@@ -210,7 +210,7 @@ describe("graph builder (direct DB)", () => {
       ]);
 
       const summary = buildDependencyGraph({ db });
-      expect(summary).toMatchObject({ edges: 1, filesProcessed: 1, resolvedImports: 1 });
+      expect(summary).toMatchObject({ edges: 1, filesProcessed: 1 });
       expect(readEdges(db)).toEqual([{ source: "a.ts", target: "b.ts", kind: "esm" }]);
 
       // Classification counts import STATEMENTS (not deduped edges).

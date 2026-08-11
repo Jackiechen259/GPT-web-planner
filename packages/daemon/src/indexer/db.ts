@@ -609,7 +609,9 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
       const prefix = normalizeRelPath(relDir);
       if (prefix === "") return 0;
       const escaped = prefix.replace(/[\\%_]/g, (m) => `\\${m}`);
-      const rows = stmtGetFileIdsByPrefix.all(prefix, `${escaped}%`) as { id: string }[];
+      // Boundary-correct: exact dir, or paths under `<dir>/` — a sibling like
+      // `src/backup.ts` must not be removed for the `src/b` directory.
+      const rows = stmtGetFileIdsByPrefix.all(prefix, `${escaped}/%`) as { id: string }[];
       if (rows.length === 0) return 0;
       withTransaction(() => {
         for (const r of rows) deleteFileCascadeInner(r.id);
@@ -782,7 +784,7 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
         substring ? `%${name.replace(/[\\%_]/g, (m) => `\\${m}`)}%` : name,
         pathPrefix ?? null,
         pathPrefix ?? null,
-        pathPrefix === undefined ? null : `${pathPrefix.replace(/[\\%_]/g, (m) => `\\${m}`)}%`,
+        pathPrefix === undefined ? null : `${pathPrefix.replace(/[\\%_]/g, (m) => `\\${m}`)}/%`,
         Math.max(1, Math.floor(limit)),
       ) as { path: string; line: number | null }[];
       return rows.map((r) => ({ path: r.path, line: r.line === null ? undefined : r.line }));

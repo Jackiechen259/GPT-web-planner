@@ -95,24 +95,22 @@ export interface DependencyGraphSummary {
   edges: number;
   /** Files with at least one resolved import (i.e. an outgoing edge). */
   filesProcessed: number;
-  /** Resolved import rows that became edges (after per-file dedupe). */
-  resolvedImports: number;
 }
 
 /**
  * One-shot full graph build for the scanner's "Building dependencies" phase.
  * Pages over every indexed file, derives edges from its resolved imports,
  * dedupes per file, and batch-stores them (INSERT OR IGNORE keeps the
- * UNIQUE(source, target) constraint happy). Assumes a clean `dependencies`
- * table — the phase calls `clearDependencies` first, so a rebuild never leaves
- * stale edges for files whose imports disappeared.
+ * UNIQUE(source, target) constraint happy). Delete-then-insert: this function
+ * clears the `dependencies` table first, so a rebuild never leaves stale edges
+ * for files whose imports disappeared.
  */
 export function buildDependencyGraph(options: BuildDependencyGraphOptions): DependencyGraphSummary {
   const { db } = options;
   const total = options.total ?? 0;
   const onProgress = options.onProgress ?? (() => {});
   db.clearDependencies();
-  const summary: DependencyGraphSummary = { edges: 0, filesProcessed: 0, resolvedImports: 0 };
+  const summary: DependencyGraphSummary = { edges: 0, filesProcessed: 0 };
 
   let offset = 0;
   let seen = 0;
@@ -126,7 +124,6 @@ export function buildDependencyGraph(options: BuildDependencyGraphOptions): Depe
       const edges = edgesFromImports(file.id, db.getImportsForFile(file.id));
       if (edges.length > 0) {
         summary.filesProcessed += 1;
-        summary.resolvedImports += edges.length;
         pending.push(...edges);
       }
       if (pending.length >= GRAPH_STORE_BATCH) {

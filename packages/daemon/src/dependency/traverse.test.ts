@@ -190,6 +190,21 @@ describe("traceDependencies", () => {
     }
   });
 
+  it("does not report depth truncation for back-edges at the depth cap", () => {
+    const db = openIndexDb("traverse-repo", dataDir);
+    try {
+      const [a, b] = seedChain(db, ["a.ts", "b.ts"]) as [string, string];
+      db.insertDependencies([{ sourceFileId: b, targetFileId: a, kind: "esm" }]); // a→b→a
+      const t = traceDependencies({ db, filePath: "a.ts", direction: "dependencies", maxDepth: 1 });
+      expect(t.nodes.map((n) => n.path)).toEqual(["a.ts", "b.ts"]);
+      // b sits at the depth cap but its only neighbor is already-visited a — a
+      // back-edge, not deeper structure, so depth truncation must NOT be set.
+      expect(t.truncated).toEqual({ depth: false, nodes: false });
+    } finally {
+      db.close();
+    }
+  });
+
   it("throws DependencyFileNotFoundError for an unknown start file", () => {
     const db = openIndexDb("traverse-repo", dataDir);
     try {
@@ -255,8 +270,26 @@ describe("findCycles", () => {
   it("ignores self-loops and reports no cycles for an acyclic graph", () => {
     const db = openIndexDb("traverse-repo", dataDir);
     try {
-      seedChain(db, ["a.ts", "b.ts", "c.ts"]);
+      const [a] = seedChain(db, ["a.ts", "b.ts", "c.ts"]) as [string];
+      // A file that imports itself (e.g. via `./samefile`) is a self-loop, not
+      // a cycle — the docstring promises it is ignored (and must not inflate
+      // the cached `cycle_count`).
+      db.insertDependencies([{ sourceFileId: a, targetFileId: a, kind: "esm" }]);
       expect(findCycles(db)).toEqual([]);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("does not let a self-loop inflate a real cycle's count", () => {
+    const db = openIndexDb("traverse-repo", dataDir);
+    try {
+      const [a, b] = seedChain(db, ["a.ts", "b.ts"]) as [string, string];
+      db.insertDependencies([
+        { sourceFileId: b, targetFileId: a, kind: "esm" }, // real a→b→a cycle
+        { sourceFileId: a, targetFileId: a, kind: "esm" }, // self-loop, ignored
+      ]);
+      expect(findCycles(db)).toEqual([["a.ts", "b.ts", "a.ts"]]);
     } finally {
       db.close();
     }

@@ -92,8 +92,9 @@ export function traceDependencies(options: TraceOptions): TraceResult {
       direction === "dependencies" ? db.getOutgoingDependencies(fileId) : db.getIncomingDependencies(fileId);
 
     if (depth >= maxDepth) {
-      // Edges beyond the cap exist → the trace is depth-truncated.
-      if (neighbors.length > 0) truncated.depth = true;
+      // Depth-truncated only when a neighbor at the cap would be a *new* node —
+      // back-edges to already-visited cycle members are not deeper structure.
+      if (neighbors.some((n) => !visited.has(n.path))) truncated.depth = true;
       continue;
     }
 
@@ -195,6 +196,7 @@ export function findCycles(db: IndexDb, options: FindCyclesOptions = {}): string
       const neighbors = adjacency.get(current) ?? [];
       for (const next of neighbors) {
         if (steps >= MAX_CYCLE_STEPS || cycles.length >= maxCycles) return;
+        if (next === current) continue; // self-loops are ignored (documented above)
         if (next === start && trail.length >= 1) {
           // Elementary cycle (length ≥ 2 distinct nodes) back to the start.
           record(start, trail);

@@ -175,6 +175,15 @@ describe("delete cascades", () => {
     expect(db.getFileByPath("z.ts")).not.toBeNull();
   });
 
+  it("deleteFilesByDirPrefix is boundary-correct (no sibling-prefix matches)", () => {
+    db.upsertFile(fileRecord("src/b/inner.ts"));
+    db.upsertFile(fileRecord("src/backup.ts")); // sibling: `src/b` text prefix, different file
+    const removed = db.deleteFilesByDirPrefix("src/b");
+    expect(removed).toBe(1);
+    expect(db.getFileByPath("src/b/inner.ts")).toBeNull();
+    expect(db.getFileByPath("src/backup.ts")).not.toBeNull();
+  });
+
   it("deleteFilesByDirPrefix refuses the empty/root prefix", () => {
     db.upsertFile(fileRecord("a/x.ts"));
     expect(db.deleteFilesByDirPrefix("")).toBe(0);

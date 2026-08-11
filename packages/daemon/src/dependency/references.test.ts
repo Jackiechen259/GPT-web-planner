@@ -112,6 +112,25 @@ describe("findReferences — indexed", () => {
       db.close();
     }
   });
+
+  it("path filter is boundary-correct (no sibling-prefix matches)", async () => {
+    mkdirSync(join(repoRoot, "src", "b"), { recursive: true });
+    writeFileSync(join(repoRoot, "src", "a.ts"), `export function foo(): void {}\n`, "utf8");
+    writeFileSync(join(repoRoot, "src", "backup.ts"), `import { foo } from "./a";\nfoo();\n`, "utf8");
+    writeFileSync(join(repoRoot, "src", "b", "c.ts"), `import { foo } from "../a";\nfoo();\n`, "utf8");
+    const db = openIndexDb("refs-repo", dataDir);
+    try {
+      await scanRepository({ repository: repo(repoRoot), db, log: logger(), onProgress: () => {} });
+      // `src/b` is a directory; `src/backup.ts` shares the `src/b` TEXT prefix
+      // but lives outside the directory and must not match the indexed filter.
+      const refs = findReferences({ db, symbolQuery: "foo", path: "src/b" });
+      expect(refs.total).toBeGreaterThan(0);
+      expect(refs.results.some((r) => r.path === "src/b/c.ts")).toBe(true);
+      expect(refs.results.some((r) => r.path === "src/backup.ts")).toBe(false);
+    } finally {
+      db.close();
+    }
+  });
 });
 
 describe("findReferences — fallback", () => {

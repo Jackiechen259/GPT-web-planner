@@ -245,6 +245,10 @@ export function createWatcher(options: WatcherOptions): Watcher {
             if (store.ok) {
               // Rebuild this file's outgoing dependency edges from the freshly
               // stored, resolved imports (delete-then-insert — no stale edges).
+              // We rebuild from the stored rows (via `updateFileDependencies`)
+              // rather than re-resolving the raw imports through
+              // `extractAndStoreDependencies`: `extractAndStoreSymbols` already
+              // resolved them, so this avoids a second resolution pass.
               const file = db.getFileByPath(result.record.path);
               if (file !== null) updateFileDependencies(db, file.id);
             }

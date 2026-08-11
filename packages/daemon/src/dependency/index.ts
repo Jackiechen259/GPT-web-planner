@@ -7,7 +7,8 @@
  *
  * The scanner's "Building dependencies" phase drives `buildDependencyGraph`
  * and `populateSymbolReferences` (see `indexer/scanner.ts`); the watcher keeps
- * a changed file's edges fresh via `updateFileDependencies`.
+ * a changed file's edges fresh via `updateFileDependencies` (built from the
+ * imports it already stored).
  */
 import { pathId, type IndexDb, type FileRecord } from "../indexer/db.js";
 import { resolveLocalImport } from "../symbols/imports.js";
@@ -36,8 +37,15 @@ export interface ExtractAndStoreDependenciesResult {
  * Updates one file's outgoing dependency edges from freshly extracted imports
  * (delete-then-insert, idempotent). Best-effort LOCAL resolution only —
  * external and unresolved targets produce no edge and are left to the
- * `imports` table (plan §16). This is the watcher-facing per-file hook; it
- * re-resolves the raw imports so callers need not pre-resolve them.
+ * `imports` table (plan §16).
+ *
+ * This is the API for callers that hold freshly extracted RAW imports and want
+ * resolution done here (each target is re-resolved via `resolveLocalImport`).
+ * The watcher deliberately does NOT use it: `extractAndStoreSymbols` has
+ * already resolved the imports and stored them with `resolved_file_id`, so the
+ * watcher rebuilds a changed file's edges from those stored rows via
+ * `updateFileDependencies` (graph.ts) — avoiding a second, redundant
+ * resolution pass over the same targets.
  */
 export function extractAndStoreDependencies(args: ExtractAndStoreDependenciesArgs): ExtractAndStoreDependenciesResult {
   const { db, fileRecord, imports } = args;
