@@ -29,6 +29,7 @@ import {
 } from "../security/ignore.js";
 import type { IndexDb } from "./db.js";
 import { indexFile } from "./scanner.js";
+import { extractAndStoreSymbols, SYMBOL_MAX_BYTES } from "../symbols/index.js";
 
 export type WatcherEvent = "add" | "change" | "unlink" | "addDir" | "unlinkDir";
 export type WatcherAction = "indexed" | "deleted" | "removed" | "none";
@@ -225,6 +226,26 @@ export function createWatcher(options: WatcherOptions): Watcher {
           const id = db.upsertFile(result.record);
           db.replaceFileChunks(id, result.record.path, result.chunks);
         });
+        // Keep symbols/imports in sync with content: re-extract after the chunks
+        // are stored, reconstructing the source from the chunks (lossless \n-join).
+        if (
+          result.record.language !== undefined &&
+          result.record.size <= SYMBOL_MAX_BYTES &&
+          result.chunks.length > 0
+        ) {
+          try {
+            const source = result.chunks.map((c) => c.content).join("\n");
+            await extractAndStoreSymbols({
+              db,
+              fileRecord: result.record,
+              source,
+              language: result.record.language,
+            });
+          } catch (err) {
+            // Symbol extraction must never take a content update down.
+            log.warn("watcher: symbol re-extraction failed", { rel, error: errMessage(err) });
+          }
+        }
         onChange?.({ repositoryId: repository.id, relPath: rel, event, action: "indexed" });
         log.debug("watcher indexed change", { rel, size: result.record.size });
       } catch (err) {

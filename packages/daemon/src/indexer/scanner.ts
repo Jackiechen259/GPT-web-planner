@@ -17,10 +17,9 @@
  * Symlinks are never followed (sandbox §7) — symlinked entries are skipped.
  *
  * Progress phases (plan §12): "Scanning files" climbs during the walk,
- * "Parsing source" is reported at its completion point, and the symbol /
- * dependency phases are **plumbing only** in this task — Phase 4 wires real
- * extraction into the clearly-marked extension points at the bottom, using
- * `db.insertSymbols` / `db.insertImports` / `db.insertDependencies`.
+ * "Parsing source" is reported at its completion point, "Building symbols"
+ * runs the tree-sitter pass (`runSymbolPass`, plan §15/§16), and "Building
+ * dependencies" remains plumbing-only in this task.
  */
 import { createHash } from "node:crypto";
 import { createReadStream } from "node:fs";
@@ -42,6 +41,7 @@ import {
   type FileRecord,
   type IndexDb,
 } from "./db.js";
+import { runSymbolPass } from "../symbols/index.js";
 
 /** Number of files written per transaction batch. */
 export const BATCH_SIZE = 500;
@@ -59,6 +59,9 @@ export const PROGRESS_EVERY = 100;
 export const SCAN_PHASE_MAX_PERCENT = 50;
 /** "Parsing source" is reported at its completion point in this task. */
 export const PARSE_PHASE_PERCENT = 70;
+/** "Building symbols" phase percent range (climbs as files are processed). */
+export const SYMBOL_PHASE_START_PERCENT = 74;
+export const SYMBOL_PHASE_END_PERCENT = 87;
 /** Cap on collected per-file errors (keeps memory bounded on broken trees). */
 export const MAX_ERRORS = 1000;
 /** Text chunks per file: 200 lines, no overlap (documented in the report). */
@@ -110,6 +113,10 @@ export interface ScanSummary {
   gitignoreRules: GitignoreRule[];
   /** Number of transaction batches flushed (count + byte triggers + final). */
   batchFlushes: number;
+  /** Symbols stored by the "Building symbols" pass (0 when grammars unavailable). */
+  symbolsExtracted: number;
+  /** Import statements stored by the "Building symbols" pass. */
+  importsExtracted: number;
 }
 
 /** Result of reading + classifying a single file, shared with the watcher. */
@@ -281,6 +288,8 @@ export async function scanRepository(options: ScanRepositoryOptions): Promise<Sc
     errors: [],
     gitignoreRules: [],
     batchFlushes: 0,
+    symbolsExtracted: 0,
+    importsExtracted: 0,
   };
 
   try {
@@ -397,12 +406,33 @@ export async function scanRepository(options: ScanRepositoryOptions): Promise<Sc
   // insertion, so "Parsing source" is reported at its completion point.
   onProgress("Parsing source", PARSE_PHASE_PERCENT);
 
-  // === Phase 4 extension points ==============================================
-  // Symbol extraction ("Building symbols") and import/dependency extraction
-  // ("Building dependencies") are owned by Phase 4 (tree-sitter). The phases are
-  // reported now so callers see the full pipeline; Phase 4 plugs the real work
-  // in here using db.insertSymbols / db.insertImports / db.insertDependencies.
-  onProgress("Building symbols", 0);
+  // === "Building symbols" (tree-sitter pass, plan §15/§16) ===================
+  // Pages over every indexed file, skips unsupported/oversized/binary files,
+  // extracts symbols + imports, and batch-stores them. Best-effort: a file that
+  // fails extraction is skipped; a missing grammar just yields zero symbols.
+  // Progress climbs the phase's percent range as files are processed.
+  onProgress("Building symbols", SYMBOL_PHASE_START_PERCENT);
+  const symbolPass = await runSymbolPass({
+    db,
+    total: inserted,
+    onProgress: (fraction) =>
+      onProgress(
+        "Building symbols",
+        SYMBOL_PHASE_START_PERCENT +
+          Math.floor(fraction * (SYMBOL_PHASE_END_PERCENT - SYMBOL_PHASE_START_PERCENT)),
+      ),
+  });
+  summary.symbolsExtracted = symbolPass.symbolsExtracted;
+  summary.importsExtracted = symbolPass.importsExtracted;
+  log.info("symbol pass complete", {
+    repository: repository.id,
+    filesProcessed: symbolPass.filesProcessed,
+    filesSkipped: symbolPass.filesSkipped,
+    symbolsExtracted: summary.symbolsExtracted,
+    importsExtracted: summary.importsExtracted,
+  });
+
+  // "Building dependencies" remains plumbing-only in this task (plan §16 deps).
   onProgress("Building dependencies", 0);
 
   // Finalise: persist counts + timing metadata.
@@ -414,7 +444,8 @@ export async function scanRepository(options: ScanRepositoryOptions): Promise<Sc
   db.setMetadata("last_full_index_at", new Date().toISOString());
   db.setMetadata("index_duration_ms", String(summary.durationMs));
   db.setMetadata("file_count", String(summary.filesIndexed));
-  db.setMetadata("symbol_count", "0");
+  db.setMetadata("symbol_count", String(summary.symbolsExtracted));
+  db.setMetadata("import_count", String(summary.importsExtracted));
   db.setMetadata("bytes_indexed", String(summary.bytesIndexed));
   onProgress("Finalising", 100);
 

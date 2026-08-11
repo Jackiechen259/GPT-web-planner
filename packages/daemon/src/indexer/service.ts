@@ -11,6 +11,7 @@ import type { Repository } from "@repobridge/shared";
 import type { Logger } from "../logging/index.js";
 import { LANGUAGES } from "../security/classify.js";
 import type { RepositoryRegistry } from "../repository/registry.js";
+import { configureGrammarDirs } from "../symbols/grammar.js";
 import { openIndexDb, type IndexDb } from "./db.js";
 import { scanRepository, type ScanSummary } from "./scanner.js";
 import { createWatcher, type Watcher } from "./watcher.js";
@@ -59,6 +60,10 @@ export function createIndexService(options: IndexServiceOptions): IndexService {
   const dbs = new Map<string, IndexDb>();
   const watchers = new Map<string, Watcher>();
 
+  // Point the tree-sitter grammar loader at the daemon data dir so the
+  // standalone executable can find the shipped grammar WASM files.
+  configureGrammarDirs(dataDir, logger);
+
   const stopForRepository = async (repositoryId: string): Promise<void> => {
     const watcher = watchers.get(repositoryId);
     if (watcher !== undefined) {
@@ -93,7 +98,7 @@ export function createIndexService(options: IndexServiceOptions): IndexService {
       });
       registry.setIndexStatus(repositoryId, "ready", {
         fileCount: summary.filesIndexed,
-        symbolCount: 0,
+        symbolCount: summary.symbolsExtracted,
       });
       const watcher = createWatcher({
         repository: repo,

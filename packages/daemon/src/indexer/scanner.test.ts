@@ -198,9 +198,12 @@ describe("scanRepository", () => {
     writeFileTree();
     const db = openIndexDb("test-repo", dataDir);
     try {
-      await scan(db);
+      const { summary } = await scan(db);
       expect(db.getMetadata("file_count")).toBe("9");
-      expect(db.getMetadata("symbol_count")).toBe("0");
+      // The tree-sitter pass records real symbol/import counts.
+      expect(db.getMetadata("symbol_count")).toBe(String(summary.symbolsExtracted));
+      expect(db.getMetadata("import_count")).toBe(String(summary.importsExtracted));
+      expect(summary.symbolsExtracted).toBeGreaterThan(0);
       expect(db.getMetadata("last_full_index_at")).not.toBeNull();
       expect(db.getMetadata("index_duration_ms")).not.toBeNull();
     } finally {

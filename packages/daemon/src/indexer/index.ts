@@ -1,9 +1,9 @@
 /**
  * Repository indexer — SQLite index + streaming scanner + incremental watcher
- * (plan §11–§13). Phase 4 later wires symbol/import/dependency extraction into
- * the scanner's marked extension points via the db methods.
+ * + tree-sitter symbol/import extraction (plan §11–§13, §15, §16).
  */
 export * from "./db.js";
 export * from "./scanner.js";
 export * from "./watcher.js";
 export * from "./service.js";
+export * from "../symbols/index.js";

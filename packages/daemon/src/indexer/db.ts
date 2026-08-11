@@ -116,6 +116,17 @@ export interface SymbolSearchResult {
   signature?: string;
 }
 
+/** One symbol row of a file, as returned by `getSymbolsForFile`. */
+export interface FileSymbolRow {
+  name: string;
+  kind: string;
+  /** 1-based start line. */
+  startLine?: number;
+  endLine?: number;
+  signature?: string;
+  parentSymbol?: string;
+}
+
 export interface IndexStats {
   files: number;
   symbols: number;
@@ -150,10 +161,27 @@ export interface IndexDb {
   insertImports(batch: readonly ImportRecord[]): void;
   insertDependencies(batch: readonly DependencyRecord[]): void;
 
+  /**
+   * Replaces a file's symbols AND imports in one transaction (delete-then-insert,
+   * so re-extraction on content change never leaves duplicates).
+   */
+  replaceFileSymbols(fileId: string, symbols: readonly SymbolRecord[], imports: readonly ImportRecord[]): void;
+  /** All symbols of one file, ordered by start line (then name). */
+  getSymbolsForFile(filePath: string): FileSymbolRow[];
+  /**
+   * Substring search over symbol names (`LIKE '%query%'`, ESCAPE-aware), with an
+   * optional kind filter. Empty queries return []. Used by `find_symbol`.
+   */
+  findSymbols(query: string, kind?: string, maxResults?: number): SymbolSearchResult[];
+  /** Page of all files ordered by path (used by the post-walk symbol pass). */
+  getFiles(limit: number, offset: number): FileRow[];
+
   /** Appends chunks + FTS rows for a file (the file row must exist). */
   insertChunks(fileId: string, path: string, chunks: readonly Chunk[]): void;
   /** Replaces a file's chunks + FTS rows (used on content change). */
   replaceFileChunks(fileId: string, path: string, chunks: readonly Chunk[]): void;
+  /** Reads a file's chunks in order (used to reconstruct source for symbol extraction). */
+  getFileChunks(filePath: string): Chunk[];
 
   setMetadata(key: string, value: string): void;
   getMetadata(key: string): string | null;
@@ -279,7 +307,19 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
   db.exec(SCHEMA_SQL);
 
   // --- prepared statements (created once, reused across batches) ---
-  const stmtInsertFile = db.query(
+  // Every statement is tracked so `close()` can finalize them all. bun:sqlite's
+  // `db.close()` does not always release statements synchronously — once more
+  // than ~20 are outstanding it defers finalization to the GC, leaving the
+  // `.sqlite` file open. On Windows that makes rmSync of the data dir fail with
+  // EBUSY. Explicitly finalizing each statement before closing fixes the leak.
+  const statements: ReturnType<typeof db.query>[] = [];
+  const prepare = (sql: string): ReturnType<typeof db.query> => {
+    const stmt = db.query(sql);
+    statements.push(stmt);
+    return stmt;
+  };
+
+  const stmtInsertFile = prepare(
     `INSERT INTO files (id, path, language, classification, size, mtime, content_hash, indexed_at)
      VALUES (?, ?, ?, ?, ?, ?, ?, ?)
      ON CONFLICT(path) DO UPDATE SET
@@ -290,42 +330,42 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
        content_hash = excluded.content_hash,
        indexed_at = excluded.indexed_at`,
   );
-  const stmtGetFileByPath = db.query("SELECT * FROM files WHERE path = ?");
-  const stmtGetFileById = db.query("SELECT * FROM files WHERE id = ?");
-  const stmtInsertChunk = db.query(
+  const stmtGetFileByPath = prepare("SELECT * FROM files WHERE path = ?");
+  const stmtGetFileById = prepare("SELECT * FROM files WHERE id = ?");
+  const stmtInsertChunk = prepare(
     "INSERT INTO file_chunks (file_id, path, chunk_index, content) VALUES (?, ?, ?, ?)",
   );
-  const stmtInsertFtsRow = db.query(
+  const stmtInsertFtsRow = prepare(
     "INSERT INTO files_fts (rowid, file_id, path, content) VALUES (?, ?, ?, ?)",
   );
-  const stmtLastRowId = db.query("SELECT last_insert_rowid() AS id");
-  const stmtDeleteFtsByFile = db.query(
+  const stmtLastRowId = prepare("SELECT last_insert_rowid() AS id");
+  const stmtDeleteFtsByFile = prepare(
     "DELETE FROM files_fts WHERE rowid IN (SELECT id FROM file_chunks WHERE file_id = ?)",
   );
-  const stmtDeleteChunksByFile = db.query("DELETE FROM file_chunks WHERE file_id = ?");
-  const stmtDeleteDepsByFile = db.query(
+  const stmtDeleteChunksByFile = prepare("DELETE FROM file_chunks WHERE file_id = ?");
+  const stmtDeleteDepsByFile = prepare(
     "DELETE FROM dependencies WHERE source_file_id = ? OR target_file_id = ?",
   );
-  const stmtDeleteFileById = db.query("DELETE FROM files WHERE id = ?");
-  const stmtInsertSymbol = db.query(
+  const stmtDeleteFileById = prepare("DELETE FROM files WHERE id = ?");
+  const stmtInsertSymbol = prepare(
     `INSERT INTO symbols (file_id, name, kind, start_line, end_line, signature, parent_symbol)
      VALUES (?, ?, ?, ?, ?, ?, ?)`,
   );
-  const stmtInsertImport = db.query(
+  const stmtInsertImport = prepare(
     `INSERT INTO imports (source_file_id, target, resolved_file_id, import_kind, line)
      VALUES (?, ?, ?, ?, ?)`,
   );
-  const stmtInsertDependency = db.query(
+  const stmtInsertDependency = prepare(
     `INSERT INTO dependencies (source_file_id, target_file_id, kind) VALUES (?, ?, ?)`,
   );
-  const stmtSetMetadata = db.query(
+  const stmtSetMetadata = prepare(
     "INSERT INTO index_metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
   );
-  const stmtGetMetadata = db.query("SELECT value FROM index_metadata WHERE key = ?");
-  const stmtGetFileIdsByPrefix = db.query(
+  const stmtGetMetadata = prepare("SELECT value FROM index_metadata WHERE key = ?");
+  const stmtGetFileIdsByPrefix = prepare(
     "SELECT id FROM files WHERE path = ? OR path LIKE ? ESCAPE '\\'",
   );
-  const stmtSearchSymbols = db.query(
+  const stmtSearchSymbols = prepare(
     `SELECT f.path AS path, s.name AS name, s.kind AS kind,
             s.start_line AS start_line, s.signature AS signature
      FROM symbols s JOIN files f ON f.id = s.file_id
@@ -333,6 +373,25 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
      ORDER BY s.name
      LIMIT ?`,
   );
+  const stmtSearchSymbolsByKind = prepare(
+    `SELECT f.path AS path, s.name AS name, s.kind AS kind,
+            s.start_line AS start_line, s.signature AS signature
+     FROM symbols s JOIN files f ON f.id = s.file_id
+     WHERE s.name LIKE ? ESCAPE '\\' AND s.kind = ?
+     ORDER BY s.name
+     LIMIT ?`,
+  );
+  const stmtDeleteSymbolsByFile = prepare("DELETE FROM symbols WHERE file_id = ?");
+  const stmtDeleteImportsByFile = prepare("DELETE FROM imports WHERE source_file_id = ?");
+  const stmtGetSymbolsByFile = prepare(
+    `SELECT name, kind, start_line, end_line, signature, parent_symbol
+     FROM symbols WHERE file_id = ?
+     ORDER BY start_line, name`,
+  );
+  const stmtGetChunksByFile = prepare(
+    "SELECT chunk_index, content FROM file_chunks WHERE file_id = ? ORDER BY chunk_index",
+  );
+  const stmtGetFilesPage = prepare("SELECT * FROM files ORDER BY path LIMIT ? OFFSET ?");
 
   // Record the schema version on open so future migrations can detect stale
   // indexes. Only written when absent — a scan also writes it, but an index
@@ -342,6 +401,7 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
   }
 
   let inTransaction = false;
+  let closed = false;
 
   const withTransaction = <T>(fn: () => T): T => {
     if (inTransaction) return fn(); // join the outer transaction
@@ -481,6 +541,65 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
       });
     },
 
+    replaceFileSymbols(fileId: string, symbols: readonly SymbolRecord[], imports: readonly ImportRecord[]): void {
+      withTransaction(() => {
+        // Delete-then-insert: re-extraction on change must not accumulate rows.
+        stmtDeleteSymbolsByFile.run(fileId);
+        stmtDeleteImportsByFile.run(fileId);
+        dbHandle.insertSymbols(symbols);
+        dbHandle.insertImports(imports);
+      });
+    },
+
+    getSymbolsForFile(filePath: string): FileSymbolRow[] {
+      const file = dbHandle.getFileByPath(filePath);
+      if (file === null) return [];
+      const rows = stmtGetSymbolsByFile.all(file.id) as {
+        name: string;
+        kind: string;
+        start_line: number | null;
+        end_line: number | null;
+        signature: string | null;
+        parent_symbol: string | null;
+      }[];
+      return rows.map((r) => ({
+        name: r.name,
+        kind: r.kind,
+        startLine: r.start_line === null ? undefined : r.start_line,
+        endLine: r.end_line === null ? undefined : r.end_line,
+        signature: r.signature === null ? undefined : r.signature,
+        parentSymbol: r.parent_symbol === null ? undefined : r.parent_symbol,
+      }));
+    },
+
+    findSymbols(query: string, kind?: string, maxResults?: number): SymbolSearchResult[] {
+      const trimmed = query.trim();
+      if (trimmed === "") return [];
+      const limit = Math.max(1, Math.floor(maxResults ?? 50));
+      const escaped = trimmed.replace(/[\\%_]/g, (m) => `\\${m}`);
+      const like = `%${escaped}%`;
+      const rows = (
+        kind === undefined || kind === ""
+          ? (stmtSearchSymbols.all(like, limit) as { path: string; name: string; kind: string; start_line: number | null; signature: string | null }[])
+          : (stmtSearchSymbolsByKind.all(like, kind, limit) as { path: string; name: string; kind: string; start_line: number | null; signature: string | null }[])
+      );
+      return rows.map((r) => ({
+        path: r.path,
+        name: r.name,
+        kind: r.kind,
+        line: r.start_line === null ? undefined : r.start_line,
+        signature: r.signature === null ? undefined : r.signature,
+      }));
+    },
+
+    getFiles(limit: number, offset: number): FileRow[] {
+      const rows = stmtGetFilesPage.all(Math.max(1, Math.floor(limit)), Math.max(0, Math.floor(offset))) as Record<
+        string,
+        unknown
+      >[];
+      return rows.map(rowToFile);
+    },
+
     insertChunks(fileId: string, path: string, chunks: readonly Chunk[]): void {
       withTransaction(() => insertChunksInner(fileId, path, chunks));
     },
@@ -493,6 +612,13 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
       });
     },
 
+    getFileChunks(filePath: string): Chunk[] {
+      const file = dbHandle.getFileByPath(filePath);
+      if (file === null) return [];
+      const rows = stmtGetChunksByFile.all(file.id) as { chunk_index: number; content: string }[];
+      return rows.map((r) => ({ chunkIndex: r.chunk_index, content: r.content }));
+    },
+
     setMetadata(key: string, value: string): void {
       stmtSetMetadata.run(key, value);
     },
@@ -503,18 +629,16 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
     },
 
     getStats(): IndexStats {
-      const row = db
-        .query(
-          `SELECT
-             (SELECT COUNT(*) FROM files) AS files,
-             (SELECT COUNT(*) FROM symbols) AS symbols,
-             (SELECT COUNT(*) FROM symbol_references) AS symbolReferences,
-             (SELECT COUNT(*) FROM imports) AS imports,
-             (SELECT COUNT(*) FROM dependencies) AS dependencies,
-             (SELECT COUNT(*) FROM file_chunks) AS chunks,
-             (SELECT COALESCE(SUM(size), 0) FROM files) AS totalBytes`,
-        )
-        .get() as {
+      const row = prepare(
+        `SELECT
+           (SELECT COUNT(*) FROM files) AS files,
+           (SELECT COUNT(*) FROM symbols) AS symbols,
+           (SELECT COUNT(*) FROM symbol_references) AS symbolReferences,
+           (SELECT COUNT(*) FROM imports) AS imports,
+           (SELECT COUNT(*) FROM dependencies) AS dependencies,
+           (SELECT COUNT(*) FROM file_chunks) AS chunks,
+           (SELECT COALESCE(SUM(size), 0) FROM files) AS totalBytes`,
+      ).get() as {
         files: number;
         symbols: number;
         symbolReferences: number;
@@ -536,16 +660,14 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
       const match = buildFtsQuery(query);
       if (match === null) return [];
       try {
-        const rows = db
-          .query(
-            `SELECT f.path AS path, snippet(files_fts, ${FTS_CONTENT_COLUMN}, '<em>', '</em>', '…', 40) AS snippet
-             FROM files_fts
-             JOIN files f ON f.id = files_fts.file_id
-             WHERE files_fts MATCH ?
-             ORDER BY bm25(files_fts)
-             LIMIT ?`,
-          )
-          .all(match, Math.max(1, Math.floor(limit))) as { path: string; snippet: string }[];
+        const rows = prepare(
+          `SELECT f.path AS path, snippet(files_fts, ${FTS_CONTENT_COLUMN}, '<em>', '</em>', '…', 40) AS snippet
+           FROM files_fts
+           JOIN files f ON f.id = files_fts.file_id
+           WHERE files_fts MATCH ?
+           ORDER BY bm25(files_fts)
+           LIMIT ?`,
+        ).all(match, Math.max(1, Math.floor(limit))) as { path: string; snippet: string }[];
         return rows;
       } catch {
         // An FTS query that escapes the sanitizer (or an index inconsistency)
@@ -586,6 +708,17 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
     },
 
     close(): void {
+      if (closed) return;
+      closed = true;
+      // Finalize every prepared statement before closing the connection so the
+      // runtime releases the file handle synchronously (see `prepare` above).
+      for (const stmt of statements) {
+        try {
+          stmt.finalize();
+        } catch {
+          // A statement may already have been finalized by the runtime.
+        }
+      }
       db.close();
     },
   };

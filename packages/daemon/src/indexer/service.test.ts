@@ -87,7 +87,7 @@ describe("index service", () => {
     expect(status.repositoryId).toBe(repo.id);
     expect(status.indexStatus).toBe("ready");
     expect(status.indexedFiles).toBe(2);
-    expect(status.symbols).toBe(0);
+    expect(status.symbols).toBeGreaterThan(0); // tree-sitter pass stores symbols
     expect(status.dependencies).toBe(0);
     expect(status.lastIndexedAt).toBeDefined();
     expect(status.pendingUpdates).toBe(0);
