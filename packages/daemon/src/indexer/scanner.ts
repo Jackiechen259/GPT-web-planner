@@ -1,0 +1,390 @@
+/**
+ * Streaming repository scanner (plan §12, §52).
+ *
+ * Walks `repository.canonicalRootPath` depth-first with `fs/promises.readdir`,
+ * so memory stays bounded by the breadth of a single directory rather than the
+ * total tree size. `.gitignore` files are discovered during the walk and the
+ * ignore matcher is rebuilt incrementally (closest-wins), so nested rules apply
+ * to the directories beneath them without a second pass.
+ *
+ * For each non-ignored file: stat → classify (`classifyFile`, reusing the
+ * security layer) → sha-256 content hash → chunk text (≤200 lines each) →
+ * upsert `files` row + `file_chunks`/`files_fts` rows, batched into
+ * transactions of {@link BATCH_SIZE} files. Binary files are recorded but not
+ * chunked (§51). Files above {@link MAX_INDEX_BYTES} are recorded + hashed
+ * (streamed) but not chunked, keeping single-file memory bounded.
+ *
+ * Symlinks are never followed (sandbox §7) — symlinked entries are skipped.
+ *
+ * Progress phases (plan §12): "Scanning files" climbs during the walk,
+ * "Parsing source" is reported at its completion point, and the symbol /
+ * dependency phases are **plumbing only** in this task — Phase 4 wires real
+ * extraction into the clearly-marked extension points at the bottom, using
+ * `db.insertSymbols` / `db.insertImports` / `db.insertDependencies`.
+ */
+import { createHash } from "node:crypto";
+import { createReadStream } from "node:fs";
+import { open, readFile, readdir, stat } from "node:fs/promises";
+import { join } from "node:path";
+import type { Repository } from "@repobridge/shared";
+import type { Logger } from "../logging/index.js";
+import { BINARY_SNIFF_BYTES, classifyFile } from "../security/classify.js";
+import {
+  createGitignoreRuleMatcher,
+  loadGitignorePatterns,
+  type IgnoreMatcher,
+} from "../security/ignore.js";
+import { MAX_INDEX_BYTES, type Chunk, type FileRecord, type IndexDb } from "./db.js";
+
+/** Number of files written per transaction batch. */
+export const BATCH_SIZE = 500;
+/** Report scan progress every N files. */
+export const PROGRESS_EVERY = 100;
+/** "Scanning files" percent cap (parsing/symbols/deps phases own the rest). */
+export const SCAN_PHASE_MAX_PERCENT = 50;
+/** "Parsing source" is reported at its completion point in this task. */
+export const PARSE_PHASE_PERCENT = 70;
+/** Cap on collected per-file errors (keeps memory bounded on broken trees). */
+export const MAX_ERRORS = 1000;
+/** Text chunks per file: 200 lines, no overlap (documented in the report). */
+export const LINES_PER_CHUNK = 200;
+
+/** Index pipeline phases, in order (plan §12). */
+export const INDEX_PHASES = [
+  "Scanning files",
+  "Parsing source",
+  "Building symbols",
+  "Building dependencies",
+  "Finalising",
+] as const;
+export type IndexPhase = (typeof INDEX_PHASES)[number];
+export type ProgressCallback = (phase: IndexPhase, percent: number) => void;
+
+export interface ScanRepositoryOptions {
+  repository: Repository;
+  db: IndexDb;
+  log: Logger;
+  /** User custom ignore rules, applied after repository `.gitignore` files. */
+  extraPatterns?: readonly string[];
+  onProgress: ProgressCallback;
+}
+
+export interface ScanError {
+  path: string;
+  message: string;
+}
+
+export interface ScanSummary {
+  /** Files written to the `files` table. */
+  filesIndexed: number;
+  /** Ignored, symlinked, non-file, or failed entries. */
+  filesSkipped: number;
+  /** Total bytes of the files written to the index. */
+  bytesIndexed: number;
+  durationMs: number;
+  errors: ScanError[];
+}
+
+/** Result of reading + classifying a single file, shared with the watcher. */
+export type IndexFileResult =
+  | { ok: true; record: FileRecord; chunks: Chunk[] }
+  | { ok: false; message: string };
+
+export interface FileIndexMeta {
+  record: FileRecord;
+  chunks: Chunk[];
+}
+
+/** Splits text into bounded line chunks (no overlap, no empty-chunk for ""). */
+export function chunkText(content: string, linesPerChunk: number = LINES_PER_CHUNK): string[] {
+  if (content === "") return [];
+  const lines = content.split("\n");
+  if (lines.length <= linesPerChunk) return [content];
+  const chunks: string[] = [];
+  for (let i = 0; i < lines.length; i += linesPerChunk) {
+    chunks.push(lines.slice(i, i + linesPerChunk).join("\n"));
+  }
+  return chunks;
+}
+
+function sha256Hex(data: Buffer): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+/** Reads up to `n` bytes from the start of a file without loading the whole file. */
+async function readFirstBytes(absPath: string, n: number): Promise<Buffer> {
+  const handle = await open(absPath, "r");
+  try {
+    const buf = Buffer.allocUnsafe(n);
+    const { bytesRead } = await handle.read(buf, 0, n, 0);
+    return buf.subarray(0, bytesRead);
+  } finally {
+    await handle.close();
+  }
+}
+
+/** Streams a file through sha-256 in 64 KiB chunks (bounded memory). */
+function hashFileStream(absPath: string): Promise<string> {
+  return new Promise<string>((resolve, reject) => {
+    const hash = createHash("sha256");
+    const stream = createReadStream(absPath, { highWaterMark: 64 * 1024 });
+    stream.on("data", (chunk: Buffer) => hash.update(chunk));
+    stream.on("error", reject);
+    stream.on("end", () => resolve(hash.digest("hex")));
+  });
+}
+
+/**
+ * Stats + classifies + hashes + chunks one file. Reused by the scanner (full
+ * index) and the watcher (incremental updates) so both stay consistent.
+ */
+export async function indexFile(absPath: string, relPath: string): Promise<IndexFileResult> {
+  let st;
+  try {
+    st = await stat(absPath);
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+  }
+  if (!st.isFile()) return { ok: false, message: "not a regular file" };
+
+  let sample: Buffer | null = null;
+  let content: Buffer | null = null;
+  if (st.size <= BINARY_SNIFF_BYTES) {
+    try {
+      content = await readFile(absPath);
+      sample = content;
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    }
+  } else {
+    try {
+      sample = await readFirstBytes(absPath, BINARY_SNIFF_BYTES);
+    } catch (err) {
+      return { ok: false, message: err instanceof Error ? err.message : String(err) };
+    }
+  }
+
+  const cls = classifyFile(relPath, { size: st.size, sample: sample ?? undefined });
+  let hash: string;
+  try {
+    if (content !== null) {
+      hash = sha256Hex(content);
+    } else if (cls.isBinary || st.size > MAX_INDEX_BYTES) {
+      hash = await hashFileStream(absPath);
+    } else {
+      content = await readFile(absPath);
+      hash = sha256Hex(content);
+    }
+  } catch (err) {
+    return { ok: false, message: err instanceof Error ? err.message : String(err) };
+  }
+
+  const chunks: Chunk[] =
+    cls.isBinary || content === null
+      ? []
+      : chunkText(content.toString("utf8")).map((text, chunkIndex) => ({ chunkIndex, content: text }));
+
+  return {
+    ok: true,
+    record: {
+      path: relPath,
+      language: cls.language,
+      classification: cls.classification,
+      size: st.size,
+      mtime: Math.round(st.mtimeMs),
+      contentHash: hash,
+      indexedAt: Date.now(),
+    },
+    chunks,
+  };
+}
+
+/**
+ * Tracks `.gitignore` rules discovered during the walk and rebuilds the ignore
+ * matcher incrementally so the closest `.gitignore` wins.
+ */
+class GitignoreTracker {
+  private readonly rules: { dir: string; patterns: string[] }[] = [];
+  private cached: IgnoreMatcher | null = null;
+
+  constructor(private readonly extraPatterns: readonly string[]) {}
+
+  add(relDir: string, patterns: string[]): void {
+    if (patterns.length === 0) return;
+    this.rules.push({ dir: relDir, patterns });
+    this.cached = null;
+  }
+
+  matcher(): IgnoreMatcher {
+    if (this.cached === null) {
+      this.cached = createGitignoreRuleMatcher(this.rules, this.extraPatterns);
+    }
+    return this.cached;
+  }
+}
+
+interface BatchItem {
+  record: FileRecord;
+  chunks: Chunk[];
+}
+
+function errMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Full index of a repository: clears the database, streams the tree, batches
+ * inserts, reports pipeline progress, and returns a summary.
+ */
+export async function scanRepository(options: ScanRepositoryOptions): Promise<ScanSummary> {
+  const { repository, db, log, onProgress } = options;
+  const started = Date.now();
+  const root = repository.canonicalRootPath;
+  const summary: ScanSummary = {
+    filesIndexed: 0,
+    filesSkipped: 0,
+    bytesIndexed: 0,
+    durationMs: 0,
+    errors: [],
+  };
+
+  try {
+    await stat(root);
+  } catch {
+    throw new Error(`repository root not accessible: ${root}`);
+  }
+
+  db.clearIndex();
+  onProgress("Scanning files", 0);
+
+  const tracker = new GitignoreTracker(options.extraPatterns ?? []);
+  let matcher: IgnoreMatcher = tracker.matcher();
+
+  let batch: BatchItem[] = [];
+  let inserted = 0;
+  let filesSeen = 0;
+
+  const flushBatch = (): void => {
+    if (batch.length === 0) return;
+    db.withTransaction(() => {
+      for (const item of batch) {
+        const id = db.upsertFile(item.record);
+        if (item.chunks.length > 0) db.insertChunks(id, item.chunks);
+      }
+    });
+    inserted += batch.length;
+    batch = [];
+  };
+
+  const maybeProgress = (): void => {
+    if (filesSeen % PROGRESS_EVERY === 0) {
+      const percent = Math.min(SCAN_PHASE_MAX_PERCENT, Math.floor(filesSeen / 200));
+      onProgress("Scanning files", percent);
+    }
+  };
+
+  const recordError = (relPath: string, message: string): void => {
+    if (summary.errors.length < MAX_ERRORS) summary.errors.push({ path: relPath, message });
+    summary.filesSkipped += 1;
+  };
+
+  async function processFile(absPath: string, relPath: string): Promise<void> {
+    const result = await indexFile(absPath, relPath);
+    if (!result.ok) {
+      recordError(relPath, result.message);
+      return;
+    }
+    batch.push({ record: result.record, chunks: result.chunks });
+    summary.bytesIndexed += result.record.size;
+    filesSeen += 1;
+    if (batch.length >= BATCH_SIZE) flushBatch();
+    maybeProgress();
+  }
+
+  async function walk(dirAbs: string, dirRel: string): Promise<void> {
+    // A `.gitignore` in this directory applies to everything beneath it.
+    const patterns = loadGitignorePatterns(join(dirAbs, ".gitignore"));
+    if (patterns.length > 0) {
+      tracker.add(dirRel, patterns);
+      matcher = tracker.matcher();
+    }
+
+    let entries;
+    try {
+      entries = await readdir(dirAbs, { withFileTypes: true });
+    } catch (err) {
+      recordError(dirRel === "" ? "/" : dirRel, errMessage(err));
+      return;
+    }
+
+    for (const entry of entries) {
+      const name = entry.name;
+      if (name === ".git") continue; // belt-and-suspenders; also in DEFAULT_IGNORE_PATTERNS
+      const rel = dirRel === "" ? name : `${dirRel}/${name}`;
+
+      if (entry.isSymbolicLink()) {
+        // Sandbox §7: never follow symlinks (dir or file) — skip silently.
+        summary.filesSkipped += 1;
+        continue;
+      }
+      if (entry.isDirectory()) {
+        if (matcher.isIgnored(rel, true)) {
+          summary.filesSkipped += 1;
+          continue;
+        }
+        await walk(join(dirAbs, name), rel);
+      } else if (entry.isFile()) {
+        if (matcher.isIgnored(rel, false)) {
+          summary.filesSkipped += 1;
+          continue;
+        }
+        await processFile(join(dirAbs, name), rel);
+      } else {
+        // Sockets, FIFOs, device nodes — not indexable.
+        summary.filesSkipped += 1;
+      }
+    }
+  }
+
+  try {
+    await walk(root, "");
+    flushBatch();
+  } catch (err) {
+    db.setMetadata("last_error", errMessage(err));
+    throw err;
+  }
+
+  // The streaming pass above fused discovery + classification + chunking +
+  // insertion, so "Parsing source" is reported at its completion point.
+  onProgress("Parsing source", PARSE_PHASE_PERCENT);
+
+  // === Phase 4 extension points ==============================================
+  // Symbol extraction ("Building symbols") and import/dependency extraction
+  // ("Building dependencies") are owned by Phase 4 (tree-sitter). The phases are
+  // reported now so callers see the full pipeline; Phase 4 plugs the real work
+  // in here using db.insertSymbols / db.insertImports / db.insertDependencies.
+  onProgress("Building symbols", 0);
+  onProgress("Building dependencies", 0);
+
+  // Finalise: persist counts + timing metadata.
+  onProgress("Finalising", 90);
+  summary.filesIndexed = inserted;
+  summary.durationMs = Date.now() - started;
+  db.setMetadata("last_full_index_at", new Date().toISOString());
+  db.setMetadata("index_duration_ms", String(summary.durationMs));
+  db.setMetadata("file_count", String(summary.filesIndexed));
+  db.setMetadata("symbol_count", "0");
+  db.setMetadata("bytes_indexed", String(summary.bytesIndexed));
+  onProgress("Finalising", 100);
+
+  log.info("index scan complete", {
+    repository: repository.id,
+    filesIndexed: summary.filesIndexed,
+    filesSkipped: summary.filesSkipped,
+    bytesIndexed: summary.bytesIndexed,
+    durationMs: summary.durationMs,
+    errors: summary.errors.length,
+  });
+
+  return summary;
+}
