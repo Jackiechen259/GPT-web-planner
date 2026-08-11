@@ -1,0 +1,21 @@
+[package]
+name = "repobridge"
+version = "0.1.0"
+description = "RepoBridge desktop shell — launches and manages the local RepoBridge daemon sidecar."
+edition = "2021"
+rust-version = "1.77"
+
+[lib]
+name = "repobridge_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+
+[profile.release]
+# WebView2/Wry render in software on some CI machines; keep defaults otherwise.
+strip = true

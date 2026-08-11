@@ -1,0 +1,43 @@
+{
+  "name": "@repobridge/desktop",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "RepoBridge Tauri desktop shell — launches and manages the local RepoBridge daemon sidecar.",
+  "scripts": {
+    "dev": "tauri dev",
+    "build": "tauri build",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint .",
+    "prepare-sidecar": "node scripts/prepare-sidecar.mjs",
+    "prebuild:daemon": "pnpm prepare-sidecar",
+    "generate:icon": "node scripts/generate-icon.mjs && tauri icon src-tauri/icons/source.png",
+    "predev": "pnpm prepare-sidecar",
+    "prebuild": "pnpm prepare-sidecar"
+  },
+  "dependencies": {
+    "@tauri-apps/api": "^2",
+    "lucide-react": "^1.31.0",
+    "react": "^19",
+    "react-dom": "^19",
+    "zustand": "^5"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.2.2",
+    "@tauri-apps/cli": "^2",
+    "@testing-library/dom": "^10",
+    "@testing-library/jest-dom": "^6",
+    "@testing-library/react": "^16",
+    "@types/node": "^24",
+    "@types/react": "^19",
+    "@types/react-dom": "^19",
+    "@vitejs/plugin-react": "^5.1.4",
+    "eslint": "^9",
+    "jsdom": "^26",
+    "tailwindcss": "^4.2.2",
+    "typescript": "^5.9",
+    "vite": "^7",
+    "vitest": "^4"
+  }
+}
