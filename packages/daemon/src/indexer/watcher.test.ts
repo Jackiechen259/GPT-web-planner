@@ -41,6 +41,14 @@ function logger(): Logger {
   return createLogger({ level: "error", console: false });
 }
 
+async function waitFor(fn: () => boolean, timeoutMs = 8000): Promise<void> {
+  const start = Date.now();
+  while (!fn()) {
+    if (Date.now() - start > timeoutMs) throw new Error("timed out waiting for condition");
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
+}
+
 const repoRecord = {
   id: "test-repo",
   name: "watched",
@@ -223,6 +231,40 @@ describe("watcher", () => {
       await watcher.flush();
       expect(watcher.pendingCount).toBe(0);
       expect(db.getFileByPath("src/a.ts")).not.toBeNull();
+    } finally {
+      await watcher.stop();
+    }
+  });
+
+  it("reloads the ignore matcher when a nested .gitignore is edited", async () => {
+    // Rules mode (gitignoreRules supplied) enables live `.gitignore` reload,
+    // mirroring the scanner: a newly-added nested rule applies to later events.
+    mkdirSync(join(repoRoot, "nested"), { recursive: true });
+    watcher = createWatcher({
+      repository: { ...repoRecord, rootPath: repoRoot, canonicalRootPath: repoRoot },
+      db,
+      gitignoreRules: [],
+      log: logger(),
+      debounceMs: 80,
+      watchOptions,
+    });
+    await watcher.start();
+    try {
+      writeFileSync(join(repoRoot, "nested", "a.ts"), "const a = 1;\n", "utf8");
+      await watcher.flush();
+      expect(db.getFileByPath("nested/a.ts")).not.toBeNull();
+
+      // A nested `.gitignore` now ignores `*.gen.js`. The matcher reload happens
+      // synchronously when the `.gitignore` change is enqueued, so once it is
+      // indexed we know the rule is live — then create a matching file.
+      writeFileSync(join(repoRoot, "nested", ".gitignore"), "*.gen.js\n", "utf8");
+      await waitFor(() => db.getFileByPath("nested/.gitignore") !== null);
+      writeFileSync(join(repoRoot, "nested", "x.gen.js"), "const x = 1;\n", "utf8");
+      await watcher.flush();
+
+      expect(db.getFileByPath("nested/x.gen.js")).toBeNull();
+      // Existing files are untouched by the new rule.
+      expect(db.getFileByPath("nested/a.ts")).not.toBeNull();
     } finally {
       await watcher.stop();
     }

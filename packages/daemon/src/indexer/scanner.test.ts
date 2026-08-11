@@ -107,6 +107,8 @@ describe("scanRepository", () => {
       const { summary } = await scan(db);
       expect(summary.filesIndexed).toBe(9);
       expect(summary.errors).toEqual([]);
+      // Below both batch thresholds, the whole walk lands in a single flush.
+      expect(summary.batchFlushes).toBe(1);
 
       const a = db.getFileByPath("src/a.ts");
       expect(a?.classification).toBe("source");
@@ -232,6 +234,31 @@ describe("scanRepository", () => {
           onProgress: () => {},
         }),
       ).rejects.toThrow(/not accessible/);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("flushes the batch on a byte budget even below the file-count batch size", async () => {
+    mkdirSync(join(repoRoot, "src"), { recursive: true });
+    // 8 files, each a single ~400-unit chunk: with a tiny byte threshold the
+    // batch must flush mid-walk, long before BATCH_SIZE (500) files build up.
+    for (let i = 0; i < 8; i++) {
+      writeFileSync(join(repoRoot, "src", `f${i}.ts`), `${"x".repeat(400)}\n`, "utf8");
+    }
+    const db = openIndexDb("test-repo", dataDir);
+    try {
+      const summary = await scanRepository({
+        repository: repo(repoRoot),
+        db,
+        log: logger(),
+        batchMaxBytes: 300,
+        onProgress: () => {},
+      });
+      expect(summary.filesIndexed).toBe(8);
+      expect(db.getStats().files).toBe(8);
+      // The byte budget triggered several mid-walk flushes, not just the final one.
+      expect(summary.batchFlushes).toBeGreaterThan(1);
     } finally {
       db.close();
     }

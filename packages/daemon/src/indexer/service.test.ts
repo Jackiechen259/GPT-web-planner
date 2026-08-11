@@ -41,6 +41,14 @@ function logger(): Logger {
   return createLogger({ level: "error", console: false });
 }
 
+async function waitFor(fn: () => boolean, timeoutMs = 8000): Promise<void> {
+  const start = Date.now();
+  while (!fn()) {
+    if (Date.now() - start > timeoutMs) throw new Error("timed out waiting for condition");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
 function buildService(): IndexService {
   return createIndexService({ dataDir, registry, logger: logger() });
 }
@@ -123,6 +131,28 @@ describe("index service", () => {
     await service.startIndexing(repo.id);
     await service.stopWatchers();
     // A second stop is a no-op and does not throw.
+    await service.stopWatchers();
+  });
+
+  it("watcher does not index files under nested .gitignore rules the scan discovered", async () => {
+    const repo = registry.add({ name: "demo", rootPath: repoRoot });
+    // The nested `.gitignore` exists before the scan, so only the scan's
+    // discovered rules (surfaced to the watcher) know about `*.gen.js`.
+    mkdirSync(join(repoRoot, "nested"), { recursive: true });
+    writeFileSync(join(repoRoot, "nested", ".gitignore"), "*.gen.js\n", "utf8");
+    await service.startIndexing(repo.id);
+    // a.ts + README.md + the nested/.gitignore config file itself.
+    expect(service.getIndexStatus(repo.id).indexedFiles).toBe(3);
+
+    // The control file proves the watcher is live; the generated file matches
+    // the nested rule and must stay out of the index.
+    writeFileSync(join(repoRoot, "nested", "y.ts"), "export const live = 1;\n", "utf8");
+    writeFileSync(join(repoRoot, "nested", "x.gen.js"), "const generated = 1;\n", "utf8");
+
+    await waitFor(() => service.getIndexStatus(repo.id).indexedFiles >= 4);
+    await waitFor(() => service.getIndexStatus(repo.id).pendingUpdates === 0);
+    // a.ts + README.md + nested/.gitignore + y.ts — x.gen.js was ignored.
+    expect(service.getIndexStatus(repo.id).indexedFiles).toBe(4);
     await service.stopWatchers();
   });
 });

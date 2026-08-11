@@ -32,12 +32,27 @@ import { BINARY_SNIFF_BYTES, classifyFile } from "../security/classify.js";
 import {
   createGitignoreRuleMatcher,
   loadGitignorePatterns,
+  type GitignoreRule,
   type IgnoreMatcher,
 } from "../security/ignore.js";
-import { MAX_INDEX_BYTES, type Chunk, type FileRecord, type IndexDb } from "./db.js";
+import {
+  MAX_INDEX_BYTES,
+  SCHEMA_VERSION,
+  type Chunk,
+  type FileRecord,
+  type IndexDb,
+} from "./db.js";
 
 /** Number of files written per transaction batch. */
 export const BATCH_SIZE = 500;
+/**
+ * Upper bound on the buffered chunk content per batch, in UTF-16 units. The
+ * batch can also fill on bytes well before {@link BATCH_SIZE} files when a repo
+ * has data-heavy files (large JSON/locale files), keeping memory bounded
+ * (plan §52). `content.length` approximates the string memory retained in the
+ * batch more closely than UTF-8 byte length.
+ */
+export const BATCH_MAX_BYTES = 32 * 1024 * 1024;
 /** Report scan progress every N files. */
 export const PROGRESS_EVERY = 100;
 /** "Scanning files" percent cap (parsing/symbols/deps phases own the rest). */
@@ -66,6 +81,11 @@ export interface ScanRepositoryOptions {
   log: Logger;
   /** User custom ignore rules, applied after repository `.gitignore` files. */
   extraPatterns?: readonly string[];
+  /**
+   * Bytes of buffered chunk content that trigger a batch flush (default
+   * {@link BATCH_MAX_BYTES}); tests pass a tiny value to exercise the byte path.
+   */
+  batchMaxBytes?: number;
   onProgress: ProgressCallback;
 }
 
@@ -83,6 +103,13 @@ export interface ScanSummary {
   bytesIndexed: number;
   durationMs: number;
   errors: ScanError[];
+  /**
+   * The `.gitignore` rules discovered during the walk (closest-wins order),
+   * surfaced so the incremental watcher can honor the same rules the scan did.
+   */
+  gitignoreRules: GitignoreRule[];
+  /** Number of transaction batches flushed (count + byte triggers + final). */
+  batchFlushes: number;
 }
 
 /** Result of reading + classifying a single file, shared with the watcher. */
@@ -221,6 +248,11 @@ class GitignoreTracker {
     }
     return this.cached;
   }
+
+  /** The discovered rules (a defensive copy), for the watcher's matcher. */
+  snapshot(): GitignoreRule[] {
+    return this.rules.map((r) => ({ dir: r.dir, patterns: [...r.patterns] }));
+  }
 }
 
 interface BatchItem {
@@ -238,6 +270,7 @@ function errMessage(err: unknown): string {
  */
 export async function scanRepository(options: ScanRepositoryOptions): Promise<ScanSummary> {
   const { repository, db, log, onProgress } = options;
+  const batchMaxBytes = options.batchMaxBytes ?? BATCH_MAX_BYTES;
   const started = Date.now();
   const root = repository.canonicalRootPath;
   const summary: ScanSummary = {
@@ -246,6 +279,8 @@ export async function scanRepository(options: ScanRepositoryOptions): Promise<Sc
     bytesIndexed: 0,
     durationMs: 0,
     errors: [],
+    gitignoreRules: [],
+    batchFlushes: 0,
   };
 
   try {
@@ -261,6 +296,7 @@ export async function scanRepository(options: ScanRepositoryOptions): Promise<Sc
   let matcher: IgnoreMatcher = tracker.matcher();
 
   let batch: BatchItem[] = [];
+  let batchBytes = 0;
   let inserted = 0;
   let filesSeen = 0;
 
@@ -269,11 +305,13 @@ export async function scanRepository(options: ScanRepositoryOptions): Promise<Sc
     db.withTransaction(() => {
       for (const item of batch) {
         const id = db.upsertFile(item.record);
-        if (item.chunks.length > 0) db.insertChunks(id, item.chunks);
+        if (item.chunks.length > 0) db.insertChunks(id, item.record.path, item.chunks);
       }
     });
     inserted += batch.length;
+    summary.batchFlushes += 1;
     batch = [];
+    batchBytes = 0;
   };
 
   const maybeProgress = (): void => {
@@ -295,9 +333,10 @@ export async function scanRepository(options: ScanRepositoryOptions): Promise<Sc
       return;
     }
     batch.push({ record: result.record, chunks: result.chunks });
+    batchBytes += result.chunks.reduce((n, c) => n + c.content.length, 0);
     summary.bytesIndexed += result.record.size;
     filesSeen += 1;
-    if (batch.length >= BATCH_SIZE) flushBatch();
+    if (batch.length >= BATCH_SIZE || batchBytes >= batchMaxBytes) flushBatch();
     maybeProgress();
   }
 
@@ -370,6 +409,8 @@ export async function scanRepository(options: ScanRepositoryOptions): Promise<Sc
   onProgress("Finalising", 90);
   summary.filesIndexed = inserted;
   summary.durationMs = Date.now() - started;
+  summary.gitignoreRules = tracker.snapshot();
+  db.setMetadata("schema_version", String(SCHEMA_VERSION));
   db.setMetadata("last_full_index_at", new Date().toISOString());
   db.setMetadata("index_duration_ms", String(summary.durationMs));
   db.setMetadata("file_count", String(summary.filesIndexed));

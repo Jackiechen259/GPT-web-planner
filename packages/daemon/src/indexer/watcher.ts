@@ -16,11 +16,17 @@
  * never fatal, and `stop()` releases all watchers and clears pending timers.
  */
 import { existsSync, statSync } from "node:fs";
-import { join, relative } from "node:path";
+import { dirname, join, relative } from "node:path";
 import chokidar, { type ChokidarOptions, type FSWatcher } from "chokidar";
 import type { Repository } from "@repobridge/shared";
 import type { Logger } from "../logging/index.js";
-import type { IgnoreMatcher } from "../security/ignore.js";
+import {
+  createGitignoreRuleMatcher,
+  loadGitignorePatterns,
+  neverIgnoreMatcher,
+  type GitignoreRule,
+  type IgnoreMatcher,
+} from "../security/ignore.js";
 import type { IndexDb } from "./db.js";
 import { indexFile } from "./scanner.js";
 
@@ -38,7 +44,12 @@ export interface WatcherChange {
 export interface WatcherOptions {
   repository: Repository;
   db: IndexDb;
-  ignoreMatcher: IgnoreMatcher;
+  /**
+   * Ready-made ignore matcher. Ignored when {@link WatcherOptions.gitignoreRules}
+   * is provided — the watcher then builds and owns the matcher so `.gitignore`
+   * edits can reload it, mirroring the scanner.
+   */
+  ignoreMatcher?: IgnoreMatcher;
   log: Logger;
   /** Called after each processed event. */
   onChange?: (change: WatcherChange) => void;
@@ -46,6 +57,15 @@ export interface WatcherOptions {
   debounceMs?: number;
   /** Chokidar options to merge (tests force polling / low latency here). */
   watchOptions?: ChokidarOptions;
+  /**
+   * Repository `.gitignore` rules discovered by the scanner (closest-wins).
+   * When provided, the watcher owns its ignore matcher and reloads it on
+   * `.gitignore` file changes, so incremental indexing honors the same rules a
+   * full scan applied — including nested `.gitignore` files.
+   */
+  gitignoreRules?: readonly GitignoreRule[];
+  /** User custom ignore rules, applied after repo `.gitignore` rules. */
+  extraPatterns?: readonly string[];
 }
 
 export interface Watcher {
@@ -71,9 +91,23 @@ function isErrno(err: unknown, code: string): boolean {
 }
 
 export function createWatcher(options: WatcherOptions): Watcher {
-  const { repository, db, ignoreMatcher, log, onChange } = options;
+  const { repository, db, log, onChange } = options;
   const root = repository.canonicalRootPath;
   const debounceMs = options.debounceMs ?? 300;
+
+  // When the scanner surfaced `.gitignore` rules, the watcher owns the matcher
+  // so a `.gitignore` edit can reload it (mirroring the scanner's tracker).
+  // Otherwise callers pass a ready-made matcher (tests do this).
+  const extraPatterns = [...(options.extraPatterns ?? [])];
+  const gitignoreRules: GitignoreRule[] =
+    options.gitignoreRules === undefined ? [] : [...options.gitignoreRules];
+  let ignoreMatcher: IgnoreMatcher;
+  if (options.gitignoreRules !== undefined) {
+    ignoreMatcher = createGitignoreRuleMatcher(gitignoreRules, extraPatterns);
+  } else {
+    ignoreMatcher = options.ignoreMatcher ?? neverIgnoreMatcher();
+  }
+  const canReloadGitignore = options.gitignoreRules !== undefined;
 
   const timers = new Map<string, ReturnType<typeof setTimeout>>();
   const queue: Array<() => Promise<void>> = [];
@@ -81,6 +115,33 @@ export function createWatcher(options: WatcherOptions): Watcher {
   let closed = false;
   let chokidarWatcher: FSWatcher | null = null;
   let lastEventAt = Date.now(); // "an event just arrived" so the first flush settles
+
+  const isGitignorePath = (rel: string): boolean =>
+    rel === ".gitignore" || rel.endsWith("/.gitignore");
+
+  /** Repo-relative directory a `.gitignore` at `rel` scopes its rules to. */
+  const gitignoreScopeDir = (rel: string): string =>
+    rel === ".gitignore" ? "" : dirname(rel).replace(/\\/g, "/");
+
+  /**
+   * Re-reads a changed/removed `.gitignore` and rebuilds the matcher, so the
+   * watcher converges on the same ignore rules a rescan would apply.
+   */
+  const reloadGitignoreRule = (event: WatcherEvent, rel: string, abs: string): void => {
+    const dir = gitignoreScopeDir(rel);
+    const existing = gitignoreRules.findIndex((r) => r.dir === dir);
+    if (existing >= 0) gitignoreRules.splice(existing, 1);
+    if (event !== "unlink") {
+      let patterns: string[] = [];
+      try {
+        patterns = loadGitignorePatterns(abs);
+      } catch (err) {
+        log.warn("watcher: failed to reload .gitignore", { rel, error: errMessage(err) });
+      }
+      if (patterns.length > 0) gitignoreRules.push({ dir, patterns });
+    }
+    ignoreMatcher = createGitignoreRuleMatcher(gitignoreRules, extraPatterns);
+  };
 
   /**
    * Converts an absolute path to a repo-relative one: `""` for the root itself,
@@ -162,7 +223,7 @@ export function createWatcher(options: WatcherOptions): Watcher {
         }
         db.withTransaction(() => {
           const id = db.upsertFile(result.record);
-          db.replaceFileChunks(id, result.chunks);
+          db.replaceFileChunks(id, result.record.path, result.chunks);
         });
         onChange?.({ repositoryId: repository.id, relPath: rel, event, action: "indexed" });
         log.debug("watcher indexed change", { rel, size: result.record.size });
@@ -206,6 +267,11 @@ export function createWatcher(options: WatcherOptions): Watcher {
     const rel = toRel(absPath);
     if (rel === null || rel === "") return; // outside the repo, or the root itself
     if (rel === ".git" || rel.startsWith(".git/")) return;
+    // A `.gitignore` edit must update the matcher before any later event for a
+    // file beneath it is evaluated — reload eagerly, at enqueue time.
+    if (canReloadGitignore && isGitignorePath(rel)) {
+      reloadGitignoreRule(event, rel, absPath);
+    }
     if (isIgnoredPath(rel)) return;
 
     lastEventAt = Date.now();

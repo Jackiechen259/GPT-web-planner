@@ -140,9 +140,9 @@ export interface IndexDb {
   insertDependencies(batch: readonly DependencyRecord[]): void;
 
   /** Appends chunks + FTS rows for a file (the file row must exist). */
-  insertChunks(fileId: string, chunks: readonly Chunk[]): void;
+  insertChunks(fileId: string, path: string, chunks: readonly Chunk[]): void;
   /** Replaces a file's chunks + FTS rows (used on content change). */
-  replaceFileChunks(fileId: string, chunks: readonly Chunk[]): void;
+  replaceFileChunks(fileId: string, path: string, chunks: readonly Chunk[]): void;
 
   setMetadata(key: string, value: string): void;
   getMetadata(key: string): string | null;
@@ -276,13 +276,13 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
   );
   const stmtGetFileByPath = db.query("SELECT * FROM files WHERE path = ?");
   const stmtGetFileById = db.query("SELECT * FROM files WHERE id = ?");
-  const stmtGetPathByFileId = db.query("SELECT path FROM files WHERE id = ?");
   const stmtInsertChunk = db.query(
     "INSERT INTO file_chunks (file_id, path, chunk_index, content) VALUES (?, ?, ?, ?)",
   );
   const stmtInsertFtsRow = db.query(
     "INSERT INTO files_fts (rowid, file_id, path, content) VALUES (?, ?, ?, ?)",
   );
+  const stmtLastRowId = db.query("SELECT last_insert_rowid() AS id");
   const stmtDeleteFtsByFile = db.query(
     "DELETE FROM files_fts WHERE rowid IN (SELECT id FROM file_chunks WHERE file_id = ?)",
   );
@@ -309,6 +309,13 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
   const stmtGetFileIdsByPrefix = db.query(
     "SELECT id FROM files WHERE path = ? OR path LIKE ? ESCAPE '\\'",
   );
+
+  // Record the schema version on open so future migrations can detect stale
+  // indexes. Only written when absent — a scan also writes it, but an index
+  // that was never scanned still needs the version recorded.
+  if (stmtGetMetadata.get("schema_version") === null) {
+    stmtSetMetadata.run("schema_version", String(SCHEMA_VERSION));
+  }
 
   let inTransaction = false;
 
@@ -350,16 +357,12 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
     stmtDeleteFileById.run(fileId); // FK cascades symbols/imports/file_chunks
   };
 
-  const insertChunksInner = (fileId: string, chunks: readonly Chunk[]): void => {
+  const insertChunksInner = (fileId: string, path: string, chunks: readonly Chunk[]): void => {
     if (chunks.length === 0) return;
-    const pathRow = stmtGetPathByFileId.get(fileId) as { path: string } | null;
-    if (!pathRow) {
-      throw new Error(`insertChunks: no file row for id ${fileId}`);
-    }
     for (const chunk of chunks) {
-      stmtInsertChunk.run(fileId, pathRow.path, chunk.chunkIndex, chunk.content);
-      const rowid = Number((db.query("SELECT last_insert_rowid() AS id").get() as { id: number }).id);
-      stmtInsertFtsRow.run(rowid, fileId, pathRow.path, chunk.content);
+      stmtInsertChunk.run(fileId, path, chunk.chunkIndex, chunk.content);
+      const rowid = Number((stmtLastRowId.get() as { id: number }).id);
+      stmtInsertFtsRow.run(rowid, fileId, path, chunk.content);
     }
   };
 
@@ -394,7 +397,7 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
 
     deleteFile(path: string): void {
       const existing = dbHandle.getFileByPath(path);
-      if (existing) deleteFileCascadeInner(existing.id);
+      if (existing) withTransaction(() => deleteFileCascadeInner(existing.id));
     },
 
     deleteFileCascade(fileId: string): void {
@@ -454,15 +457,15 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
       });
     },
 
-    insertChunks(fileId: string, chunks: readonly Chunk[]): void {
-      withTransaction(() => insertChunksInner(fileId, chunks));
+    insertChunks(fileId: string, path: string, chunks: readonly Chunk[]): void {
+      withTransaction(() => insertChunksInner(fileId, path, chunks));
     },
 
-    replaceFileChunks(fileId: string, chunks: readonly Chunk[]): void {
+    replaceFileChunks(fileId: string, path: string, chunks: readonly Chunk[]): void {
       withTransaction(() => {
         stmtDeleteFtsByFile.run(fileId);
         stmtDeleteChunksByFile.run(fileId);
-        insertChunksInner(fileId, chunks);
+        insertChunksInner(fileId, path, chunks);
       });
     },
 

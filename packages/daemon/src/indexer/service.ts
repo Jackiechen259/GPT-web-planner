@@ -7,11 +7,9 @@
  * NOT auto-started on app boot here — the host wires that up in a later task —
  * this module only exposes the functions.
  */
-import { join } from "node:path";
 import type { Repository } from "@repobridge/shared";
 import type { Logger } from "../logging/index.js";
 import { LANGUAGES } from "../security/classify.js";
-import { createIgnoreMatcher, type IgnoreMatcher } from "../security/ignore.js";
 import type { RepositoryRegistry } from "../repository/registry.js";
 import { openIndexDb, type IndexDb } from "./db.js";
 import { scanRepository, type ScanSummary } from "./scanner.js";
@@ -61,13 +59,6 @@ export function createIndexService(options: IndexServiceOptions): IndexService {
   const dbs = new Map<string, IndexDb>();
   const watchers = new Map<string, Watcher>();
 
-  const matcherFor = (repo: Repository): IgnoreMatcher =>
-    createIgnoreMatcher({
-      repoRoot: repo.canonicalRootPath,
-      gitignorePaths: [join(repo.canonicalRootPath, ".gitignore")],
-      extraPatterns,
-    });
-
   const stopForRepository = async (repositoryId: string): Promise<void> => {
     const watcher = watchers.get(repositoryId);
     if (watcher !== undefined) {
@@ -107,7 +98,11 @@ export function createIndexService(options: IndexServiceOptions): IndexService {
       const watcher = createWatcher({
         repository: repo,
         db,
-        ignoreMatcher: matcherFor(repo),
+        // The scan surfaces the `.gitignore` rules it discovered (including
+        // nested ones); the watcher builds its matcher from them and reloads
+        // on `.gitignore` edits, so incremental indexing matches the full scan.
+        gitignoreRules: summary.gitignoreRules,
+        extraPatterns,
         log: repoLogger,
       });
       watchers.set(repositoryId, watcher);

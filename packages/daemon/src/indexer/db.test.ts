@@ -12,6 +12,7 @@ import {
   buildFtsQuery,
   openIndexDb,
   pathId,
+  SCHEMA_VERSION,
   type Chunk,
   type IndexDb,
 } from "./db.js";
@@ -100,7 +101,7 @@ describe("schema + pragmas", () => {
   });
 
   it("stores the schema version in index_metadata", () => {
-    expect(db.getMetadata("schema_version")).toBeNull(); // set by the scanner, not openIndexDb
+    expect(db.getMetadata("schema_version")).toBe(String(SCHEMA_VERSION));
   });
 
   it("uses a stable path-derived id", () => {
@@ -140,7 +141,7 @@ describe("upsert / get", () => {
 describe("delete cascades", () => {
   it("deleteFileCascade removes symbols, imports, chunks and the FK-less dependencies", () => {
     const id = db.upsertFile(fileRecord("src/a.ts"));
-    db.insertChunks(id, chunks("function alpha() {}"));
+    db.insertChunks(id, "src/a.ts", chunks("function alpha() {}"));
     db.insertSymbols([{ fileId: id, name: "alpha", kind: "function" }]);
     db.insertImports([{ sourceFileId: id, target: "fs", importKind: "esm" }]);
     db.insertDependencies([
@@ -157,7 +158,7 @@ describe("delete cascades", () => {
 
   it("deleteFile by path cascades too", () => {
     const id = db.upsertFile(fileRecord("src/a.ts"));
-    db.insertChunks(id, chunks("hello"));
+    db.insertChunks(id, "src/a.ts", chunks("hello"));
     db.deleteFile("src/a.ts");
     expect(db.getFileByPath("src/a.ts")).toBeNull();
     expect(db.getStats().chunks).toBe(0);
@@ -185,7 +186,7 @@ describe("delete cascades", () => {
 describe("chunks + FTS5", () => {
   it("insertChunks indexes content that searchFts finds with a snippet", () => {
     const id = db.upsertFile(fileRecord("src/hello.ts"));
-    db.insertChunks(id, chunks("export function helloWorld() {}", "a second line"));
+    db.insertChunks(id, "src/hello.ts", chunks("export function helloWorld() {}", "a second line"));
     const results = db.searchFts("hello", 10);
     expect(results.length).toBeGreaterThan(0);
     expect(results[0]?.path).toBe("src/hello.ts");
@@ -196,7 +197,7 @@ describe("chunks + FTS5", () => {
     // unicode61 does not split camelCase, so `myFunc*` prefixes the single
     // token `myfunctionname`.
     const id = db.upsertFile(fileRecord("src/hello.ts"));
-    db.insertChunks(id, chunks("const myFunctionName = 1;"));
+    db.insertChunks(id, "src/hello.ts", chunks("const myFunctionName = 1;"));
     expect(db.searchFts("myFunc", 10)[0]?.path).toBe("src/hello.ts");
     expect(db.searchFts("const", 10)[0]?.path).toBe("src/hello.ts");
   });
@@ -204,8 +205,8 @@ describe("chunks + FTS5", () => {
   it("ranks more-relevant files first and honours the limit", () => {
     const a = db.upsertFile(fileRecord("a.ts"));
     const b = db.upsertFile(fileRecord("b.ts"));
-    db.insertChunks(a, chunks("widget widget widget"));
-    db.insertChunks(b, chunks("widget once"));
+    db.insertChunks(a, "a.ts", chunks("widget widget widget"));
+    db.insertChunks(b, "b.ts", chunks("widget once"));
     const results = db.searchFts("widget", 10);
     expect(results[0]?.path).toBe("a.ts");
     expect(results).toHaveLength(2);
@@ -214,8 +215,8 @@ describe("chunks + FTS5", () => {
 
   it("replaceFileChunks swaps content without leaving stale hits", () => {
     const id = db.upsertFile(fileRecord("src/hello.ts"));
-    db.insertChunks(id, chunks("old content"));
-    db.replaceFileChunks(id, chunks("brand new text"));
+    db.insertChunks(id, "src/hello.ts", chunks("old content"));
+    db.replaceFileChunks(id, "src/hello.ts", chunks("brand new text"));
     expect(db.searchFts("old", 10)).toEqual([]);
     expect(db.searchFts("brand", 10)[0]?.path).toBe("src/hello.ts");
     expect(db.getStats().chunks).toBe(1);
@@ -223,7 +224,7 @@ describe("chunks + FTS5", () => {
 
   it("sanitises queries so malformed MATCH syntax cannot throw", () => {
     const id = db.upsertFile(fileRecord("src/hello.ts"));
-    db.insertChunks(id, chunks("alpha beta"));
+    db.insertChunks(id, "src/hello.ts", chunks("alpha beta"));
     expect(() => db.searchFts('"unclosed', 10)).not.toThrow();
     expect(() => db.searchFts("AND OR NOT", 10)).not.toThrow();
     expect(db.searchFts("", 10)).toEqual([]);
@@ -239,14 +240,14 @@ describe("chunks + FTS5", () => {
 
   it("clearIndex removes all content but keeps the schema usable", () => {
     const id = db.upsertFile(fileRecord("a.ts"));
-    db.insertChunks(id, chunks("alpha"));
+    db.insertChunks(id, "a.ts", chunks("alpha"));
     db.insertSymbols([{ fileId: id, name: "a", kind: "function" }]);
     db.clearIndex();
     expect(db.getStats()).toMatchObject({ files: 0, symbols: 0, chunks: 0 });
     expect(db.searchFts("alpha", 10)).toEqual([]);
     // The index still accepts new data afterwards.
     const id2 = db.upsertFile(fileRecord("b.ts"));
-    db.insertChunks(id2, chunks("beta"));
+    db.insertChunks(id2, "b.ts", chunks("beta"));
     expect(db.searchFts("beta", 10)[0]?.path).toBe("b.ts");
   });
 });
