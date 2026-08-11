@@ -93,6 +93,9 @@ importers:
       '@repobridge/shared':
         specifier: workspace:*
         version: link:../shared
+      ignore:
+        specifier: ^7.0.6
+        version: 7.0.6
       zod:
         specifier: ^4.4.3
         version: 4.4.3
