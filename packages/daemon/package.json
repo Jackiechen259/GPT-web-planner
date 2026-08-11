@@ -18,6 +18,8 @@
     "@repobridge/shared": "workspace:*",
     "chokidar": "^4.0.3",
     "ignore": "^7.0.6",
+    "tree-sitter-wasms": "^0.1.13",
+    "web-tree-sitter": "0.20.8",
     "zod": "^4.4.3"
   },
   "devDependencies": {
