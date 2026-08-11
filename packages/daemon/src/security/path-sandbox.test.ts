@@ -16,7 +16,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join, sep } from "node:path";
+import { join, parse, sep } from "node:path";
 import {
   PATH_OUTSIDE_REPOSITORY,
   PathOutsideRepositoryError,
@@ -108,6 +108,23 @@ describe("absolute and rooted paths", () => {
     expectEscape("/etc/passwd");
   });
 
+  it("accepts an absolute in-repo path sent with forward slashes (and its backslash twin)", () => {
+    if (!isWindows) return;
+    const canonical = realpathSync(root);
+    const fwd = `${canonical.replace(/\\/g, "/")}/src/a.ts`;
+    const back = join(canonical, "src", "a.ts");
+    expect(resolveRepositoryPath(root, fwd)).toBe(resolveRepositoryPath(root, back));
+    expect(existsSync(resolveRepositoryPath(root, fwd))).toBe(true);
+  });
+
+  it("rejects an absolute path on a different drive in either separator style", () => {
+    if (!isWindows) return;
+    const rootVolume = parse(realpathSync(root)).root; // e.g. "C:\\"
+    const otherDrive = rootVolume.toLowerCase().startsWith("c:") ? "Z:" : "C:";
+    expectEscape(`${otherDrive}/other/secret.txt`);
+    expectEscape(`${otherDrive}\\other\\secret.txt`);
+  });
+
   it("rejects a tilde-home literal only via the sensitive denylist, not an escape", () => {
     // `~` is NOT shell-expanded by path.resolve: it resolves inside the repo as
     // a literal directory. It is caught by the `.aws/`/`.ssh/` denylist layer.
@@ -164,6 +181,20 @@ describe("symlink and junction escapes", () => {
     }
     expectEscape("dangling-link");
     expectEscape("dangling-link/file.txt");
+  });
+
+  it("wraps a symlink loop as a structured denial (no raw ELOOP leaks)", () => {
+    const link = join(root, "loop-link");
+    try {
+      // Self-referential symlink: realpath throws ELOOP, never ENOENT.
+      symlinkSync(link, link, "file");
+    } catch {
+      console.warn("skipping: self-referential symlink creation denied in this environment");
+      return;
+    }
+    expectEscape("loop-link");
+    expectEscape("loop-link/secret.txt");
+    expectEscape("loop-link/missing/child.ts"); // missing tail through the loop
   });
 
   it("allows a symlink whose target is inside the repo", () => {

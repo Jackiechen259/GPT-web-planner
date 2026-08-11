@@ -57,9 +57,24 @@ function validPatterns(patterns: readonly string[]): string[] {
   return patterns.filter((p) => !NOT_PATTERN.test(p) && !p.startsWith("#"));
 }
 
+function isErrno(err: unknown, code: string): boolean {
+  return (
+    typeof err === "object" && err !== null && "code" in err && (err as { code?: unknown }).code === code
+  );
+}
+
 /** Reads a `.gitignore` file, dropping comments and blank lines. */
 export function loadGitignorePatterns(filePath: string): string[] {
-  const raw = readFileSync(filePath, "utf8");
+  let raw: string;
+  try {
+    raw = readFileSync(filePath, "utf8");
+  } catch (err) {
+    // A missing `.gitignore` is not an error — git simply applies no rules from
+    // a file that is absent. Other failures (permission denied, ...) still
+    // propagate: they signal a real problem worth surfacing.
+    if (isErrno(err, "ENOENT")) return [];
+    throw err;
+  }
   return raw
     .split(/\r?\n/)
     .map((line) => line.replace(/\s+$/, ""))

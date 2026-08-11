@@ -54,7 +54,14 @@ export interface IndexStatusStats {
 
 export interface RepositoryRegistry {
   list(): Repository[];
-  get(id: string): Repository | undefined;
+  /**
+   * Looks up a repository, throwing REPOSITORY_NOT_FOUND for an unknown id —
+   * consistent with the mutating methods. Use {@link find} when the caller
+   * wants an optional lookup instead.
+   */
+  get(id: string): Repository;
+  /** Optional lookup: `undefined` for an unknown id, never throws. */
+  find(id: string): Repository | undefined;
   add(input: AddRepositoryInput): Repository;
   remove(id: string): void;
   setEnabled(id: string, enabled: boolean): Repository;
@@ -181,9 +188,14 @@ export function createRepositoryRegistry(dataDir: string, logger: Logger): Repos
       return repositories.map(copy);
     },
 
-    get(id: string): Repository | undefined {
+    get(id: string): Repository {
       const repo = mustGet(id);
       return copy(repo);
+    },
+
+    find(id: string): Repository | undefined {
+      const repo = repositories.find((r) => r.id === id);
+      return repo === undefined ? undefined : copy(repo);
     },
 
     add({ name, rootPath }: AddRepositoryInput): Repository {

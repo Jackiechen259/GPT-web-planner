@@ -3,7 +3,7 @@
  * and the §50 truncation metadata shape.
  */
 import { describe, expect, it } from "bun:test";
-import { HARD_MAX_READ_LINES, MAX_READ_BYTES, MAX_READ_LINES } from "@repobridge/shared";
+import { HARD_MAX_READ_BYTES, HARD_MAX_READ_LINES, MAX_READ_BYTES, MAX_READ_LINES } from "@repobridge/shared";
 import { FILE_TOO_LARGE, enforceReadLimits, truncationMetadata } from "./limits.js";
 
 describe("enforceReadLimits — byte budget", () => {
@@ -25,6 +25,23 @@ describe("enforceReadLimits — byte budget", () => {
   it("honours a custom byte budget", () => {
     expect(enforceReadLimits({ fileSizeBytes: 200, maxBytes: 100 }).allowed).toBe(false);
     expect(enforceReadLimits({ fileSizeBytes: 100, maxBytes: 100 }).allowed).toBe(true);
+  });
+
+  it("clamps a caller-raised byte budget against the hard cap", () => {
+    const result = enforceReadLimits({
+      fileSizeBytes: HARD_MAX_READ_BYTES + 1,
+      maxBytes: HARD_MAX_READ_BYTES * 10,
+    });
+    expect(result.allowed).toBe(false);
+    if (!result.allowed) {
+      expect(result.maxBytes).toBe(HARD_MAX_READ_BYTES);
+      expect(result.hardMaxBytes).toBe(HARD_MAX_READ_BYTES);
+    }
+  });
+
+  it("honours an overridden byte budget up to the hard cap", () => {
+    const belowCap = HARD_MAX_READ_BYTES / 2;
+    expect(enforceReadLimits({ fileSizeBytes: belowCap, maxBytes: belowCap }).allowed).toBe(true);
   });
 });
 

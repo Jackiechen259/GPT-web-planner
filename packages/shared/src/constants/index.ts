@@ -23,6 +23,14 @@ export const HARD_MAX_SEARCH_RESULTS = 200;
 export const MAX_READ_LINES = 400;
 export const HARD_MAX_READ_LINES = 1000;
 export const MAX_READ_BYTES = 128 * 1024;
+/**
+ * Absolute byte ceiling for a single `read_file` call. The soft
+ * `MAX_READ_BYTES` (128 KiB) is the default clients see, but a caller may raise
+ * it — up to this hard cap, which no parameter may exceed. 8 MiB bounds a single
+ * read comfortably above any legitimate source file while keeping memory use in
+ * check.
+ */
+export const HARD_MAX_READ_BYTES = 8 * 1024 * 1024;
 export const MAX_DEPENDENCY_NODES = 200;
 export const MAX_DEPENDENCY_DEPTH = 5;
 export const MAX_GIT_DIFF_BYTES = 256 * 1024;

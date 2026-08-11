@@ -4,6 +4,7 @@ import {
   DEFAULT_IGNORE_PATTERNS,
   DEFAULT_SENSITIVE_PATTERNS,
   HARD_MAX_DIRECTORY_ENTRIES,
+  HARD_MAX_READ_BYTES,
   HARD_MAX_READ_LINES,
   HARD_MAX_SEARCH_RESULTS,
   MAX_DEPENDENCY_DEPTH,
@@ -41,6 +42,7 @@ describe("response limits", () => {
     expect(MAX_READ_LINES).toBe(400);
     expect(HARD_MAX_READ_LINES).toBe(1000);
     expect(MAX_READ_BYTES).toBe(128 * 1024);
+    expect(HARD_MAX_READ_BYTES).toBe(8 * 1024 * 1024);
     expect(MAX_DEPENDENCY_NODES).toBe(200);
     expect(MAX_DEPENDENCY_DEPTH).toBe(5);
     expect(MAX_GIT_DIFF_BYTES).toBe(256 * 1024);

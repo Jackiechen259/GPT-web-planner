@@ -161,6 +161,13 @@ describe("mutations", () => {
     expect(Date.parse(updated.updatedAt)).toBeGreaterThanOrEqual(Date.parse(repo.updatedAt));
   });
 
+  it("find returns undefined for unknown ids without throwing", () => {
+    const reg = registry();
+    const repo = reg.add({ name: "A", rootPath: repoRoot });
+    expect(reg.find(repo.id)).toEqual(repo);
+    expect(reg.find("nope")).toBeUndefined();
+  });
+
   it("throws REPOSITORY_NOT_FOUND for unknown ids", () => {
     const reg = registry();
     expect(() => reg.get("nope")).toThrow(RepositoryError);

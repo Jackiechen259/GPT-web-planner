@@ -6,7 +6,7 @@
  * the configured byte/line budgets before reading, and `truncationMetadata`
  * produces the §50 truncation shape for responses that were cut off.
  */
-import { HARD_MAX_READ_LINES, MAX_READ_BYTES, MAX_READ_LINES } from "@repobridge/shared";
+import { HARD_MAX_READ_BYTES, HARD_MAX_READ_LINES, MAX_READ_BYTES, MAX_READ_LINES } from "@repobridge/shared";
 import type { TruncationMetadata } from "@repobridge/shared";
 
 /** §58 code for a read that exceeds the configured limits. */
@@ -23,7 +23,7 @@ export interface ReadLimitsInput {
   maxLines?: number;
   /** Absolute line cap that no request may exceed. Defaults to 1000. */
   hardMaxLines?: number;
-  /** Byte budget. Defaults to §50 `MAX_READ_BYTES` (128 KiB). */
+  /** Byte budget. Defaults to §50 `MAX_READ_BYTES` (128 KiB). Clamped to `HARD_MAX_READ_BYTES`. */
   maxBytes?: number;
 }
 
@@ -34,7 +34,10 @@ export type EnforceReadLimitsResult =
       error: "file_too_large";
       code: typeof FILE_TOO_LARGE;
       fileSizeBytes: number;
+      /** Effective byte budget after clamping against the hard cap. */
       maxBytes: number;
+      /** Absolute byte ceiling no request may exceed (§ hardening). */
+      hardMaxBytes: number;
       /** Size of the requested line range (1 when no range was requested). */
       requestedLines: number;
       maxLines: number;
@@ -43,12 +46,15 @@ export type EnforceReadLimitsResult =
 
 /**
  * Enforces the §50 read budgets. A request is denied when the file exceeds the
- * byte budget, or when the requested line range exceeds the line budget (the
- * soft budget, or the hard cap when the soft budget is overridden). Returns
- * `{ allowed: true }` when the request is within limits.
+ * byte budget (a caller-raised budget is clamped to `HARD_MAX_READ_BYTES`), or
+ * when the requested line range exceeds the line budget (the soft budget, or the
+ * hard cap when the soft budget is overridden). Returns `{ allowed: true }` when
+ * the request is within limits.
  */
 export function enforceReadLimits(input: ReadLimitsInput): EnforceReadLimitsResult {
-  const maxBytes = input.maxBytes ?? MAX_READ_BYTES;
+  // The hard byte cap is absolute: no caller parameter may raise the budget
+  // past it (mirrors the absolute `hardMaxLines` behavior).
+  const maxBytes = Math.min(input.maxBytes ?? MAX_READ_BYTES, HARD_MAX_READ_BYTES);
   const maxLines = input.maxLines ?? MAX_READ_LINES;
   const hardMaxLines = input.hardMaxLines ?? HARD_MAX_READ_LINES;
 
@@ -80,6 +86,7 @@ function deny(
     code: FILE_TOO_LARGE,
     fileSizeBytes: input.fileSizeBytes,
     maxBytes,
+    hardMaxBytes: HARD_MAX_READ_BYTES,
     requestedLines: lineCount(input),
     maxLines,
     hardMaxLines,

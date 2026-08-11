@@ -65,6 +65,26 @@ describe("default ignore patterns", () => {
 });
 
 describe(".gitignore semantics", () => {
+  it("skips a gitignorePaths entry whose file does not exist", () => {
+    const matcher = createIgnoreMatcher({
+      repoRoot: repo,
+      gitignorePaths: [join(repo, ".gitignore"), join(repo, "missing", ".gitignore")],
+    });
+    // The missing file is skipped, not an error; defaults still apply.
+    expect(matcher.isIgnored("node_modules/x.js", false)).toBe(true);
+    expect(matcher.isIgnored("src/app.ts", false)).toBe(false);
+  });
+
+  it("applies existing .gitignore files even when another entry is missing", () => {
+    write(".gitignore", "*.log\n");
+    const matcher = createIgnoreMatcher({
+      repoRoot: repo,
+      gitignorePaths: [join(repo, ".gitignore"), join(repo, "missing", ".gitignore")],
+    });
+    expect(matcher.isIgnored("a.log", false)).toBe(true);
+    expect(matcher.isIgnored("src/a.ts", false)).toBe(false);
+  });
+
   it("applies root .gitignore with negation", () => {
     write(".gitignore", "*.log\n!important.log\n");
     const matcher = createIgnoreMatcher({ repoRoot: repo, gitignorePaths: [join(repo, ".gitignore")] });

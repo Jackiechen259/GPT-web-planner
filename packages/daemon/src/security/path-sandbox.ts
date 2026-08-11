@@ -72,6 +72,17 @@ function foldCase(p: string): string {
 }
 
 /**
+ * Normalises a win32 volume root (a drive letter or UNC share prefix) for
+ * comparison: separators are folded to `/`, trailing separators stripped and
+ * the result lowercased. `path.win32.parse` preserves the input separators, so
+ * `C:/` and `C:\` would otherwise compare unequal after lowercasing (§60 mixed
+ * separators). Only meaningful on win32.
+ */
+function normalizeVolume(vol: string): string {
+  return vol.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+/**
  * True when `target` is `root` itself or a descendant of it. The comparison is
  * performed on resolved paths (symlinks/junctions already expanded) and is
  * case-insensitive on win32. A target on a different volume yields an absolute
@@ -184,7 +195,10 @@ export function resolveRepositoryPath(repoRoot: string, requestedPath: string): 
   if (process.platform === "win32") {
     const requestedRoot = parse(requestedPath).root;
     const repoRootVolume = parse(root).root;
-    if (requestedRoot !== "" && requestedRoot.toLowerCase() !== repoRootVolume.toLowerCase()) {
+    // Separator-insensitive, case-insensitive volume comparison, so an absolute
+    // in-repo path sent with forward slashes (`C:/…/repo/src/a.ts`) is not
+    // falsely denied while its backslash twin is allowed (§60 mixed separators).
+    if (requestedRoot !== "" && normalizeVolume(requestedRoot) !== normalizeVolume(repoRootVolume)) {
       throw new PathOutsideRepositoryError(
         repoRoot,
         requestedPath,
@@ -205,7 +219,10 @@ export function resolveRepositoryPath(repoRoot: string, requestedPath: string): 
         if (inner instanceof SandboxReject) {
           throw new PathOutsideRepositoryError(repoRoot, requestedPath, inner.reason);
         }
-        throw inner;
+        // Any other failure while walking a non-existent target (EACCES on an
+        // unreadable ancestor, ELOOP during the upward walk, ...) surfaces as a
+        // structured denial so MCP callers never see raw OS errors.
+        throw new PathOutsideRepositoryError(repoRoot, requestedPath, "cannot resolve the requested path");
       }
     } else {
       throw new PathOutsideRepositoryError(repoRoot, requestedPath, "cannot resolve the requested path");
