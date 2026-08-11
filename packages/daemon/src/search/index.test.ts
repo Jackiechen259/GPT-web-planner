@@ -86,6 +86,14 @@ describe("clampSearchLimit", () => {
     expect(clampSearchLimit(5000)).toBe(HARD_MAX_SEARCH_RESULTS);
     expect(clampSearchLimit(2.9)).toBe(2);
   });
+
+  it("degrades malformed/non-finite input to the default instead of NaN", () => {
+    // MCP params arrive as JSON; a bad integer can be a string or NaN.
+    expect(clampSearchLimit(NaN)).toBe(MAX_SEARCH_RESULTS);
+    expect(clampSearchLimit(Infinity)).toBe(MAX_SEARCH_RESULTS);
+    expect(clampSearchLimit("abc" as unknown as number)).toBe(MAX_SEARCH_RESULTS);
+    expect(clampSearchLimit("50" as unknown as number)).toBe(MAX_SEARCH_RESULTS);
+  });
 });
 
 describe("searchCode sandbox", () => {
@@ -150,6 +158,35 @@ describe("searchCode engine selection", () => {
     expect(res.engine).toBe("fts");
     expect(res.results[0]?.path).toBe("src/app.ts");
   });
+
+  it("filters FTS fallback results to the requested path scope", async () => {
+    // A second file outside the scoped directory, indexed alongside src/app.ts.
+    const docsDir = join(repoRoot, "docs");
+    mkdirSync(docsDir, { recursive: true });
+    writeFileSync(join(docsDir, "readme.md"), "export function parseToken() {}\n");
+    const readmeId = db!.upsertFile({
+      path: "docs/readme.md",
+      classification: "source",
+      size: 10,
+      mtime: 1700000000000,
+      contentHash: "def",
+      indexedAt: 1700000001000,
+    });
+    db!.insertChunks(readmeId, "docs/readme.md", [
+      { chunkIndex: 0, content: "export function parseToken() {}" },
+    ]);
+
+    // rg is unavailable here (deps() injects a null discovery), so this runs
+    // the FTS fallback — which must honour `path` just like ripgrep does.
+    const scoped = await searchCode(deps(), { repo_id: "r1", query: "parseToken", path: "docs" });
+    expect(scoped.engine).toBe("fts");
+    expect(scoped.results.map((r) => r.path)).toEqual(["docs/readme.md"]);
+    expect(scoped.results.every((r) => r.path.startsWith("docs/"))).toBe(true);
+
+    // The repo root (no `path`) still returns both files.
+    const unscoped = await searchCode(deps(), { repo_id: "r1", query: "parseToken" });
+    expect(unscoped.results.map((r) => r.path).sort()).toEqual(["docs/readme.md", "src/app.ts"]);
+  });
 });
 
 describe("searchCode §50 limits", () => {
@@ -166,5 +203,16 @@ describe("searchCode §50 limits", () => {
   it("clamps a request below 1 up to 1", async () => {
     const res = await searchCode(deps(), { repo_id: "r1", query: "parseToken", max_results: 0 });
     expect(res.limits.maxResults).toBe(1);
+  });
+
+  it("degrades a malformed max_results to the default instead of NaN", async () => {
+    // A lax MCP client may send a non-finite value; the budget must fall back
+    // to the default rather than emit a NaN that would break rg's --max-count.
+    const res = await searchCode(deps(), {
+      repo_id: "r1",
+      query: "parseToken",
+      max_results: "abc" as unknown as number,
+    });
+    expect(res.limits.maxResults).toBe(MAX_SEARCH_RESULTS);
   });
 });

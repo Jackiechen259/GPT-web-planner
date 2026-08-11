@@ -129,6 +129,57 @@ describe("searchIndexed", () => {
     expect(searchIndexed({ db, query: "nope", limit: 10 })).toEqual({ results: [], truncated: false });
   });
 
+  it("filters results to a repo-relative directory scope", () => {
+    const a = db.upsertFile(fileRecord("src/a.ts"));
+    db.insertChunks(a, "src/a.ts", [{ chunkIndex: 0, content: "widget widget" }]);
+    const lib = db.upsertFile(fileRecord("src/lib/b.ts"));
+    db.insertChunks(lib, "src/lib/b.ts", [{ chunkIndex: 0, content: "widget widget" }]);
+    const docs = db.upsertFile(fileRecord("docs/c.md"));
+    db.insertChunks(docs, "docs/c.md", [{ chunkIndex: 0, content: "widget widget" }]);
+
+    const scoped = searchIndexed({ db, query: "widget", limit: 10, dir: "src/lib" });
+    expect(scoped.results.map((r) => r.path)).toEqual(["src/lib/b.ts"]);
+
+    // Without a dir scope every match is returned.
+    const root = searchIndexed({ db, query: "widget", limit: 10 });
+    expect(root.results.map((r) => r.path).sort()).toEqual(["docs/c.md", "src/a.ts", "src/lib/b.ts"]);
+  });
+
+  it("matches a file path given exactly at the scope", () => {
+    const a = db.upsertFile(fileRecord("src/a.ts"));
+    db.insertChunks(a, "src/a.ts", [{ chunkIndex: 0, content: "widget widget" }]);
+    const out = searchIndexed({ db, query: "widget", limit: 10, dir: "src/a.ts" });
+    expect(out.results.map((r) => r.path)).toEqual(["src/a.ts"]);
+  });
+
+  it("excludes a sibling that merely shares a path prefix with the scope", () => {
+    const a = db.upsertFile(fileRecord("src/app/x.ts"));
+    db.insertChunks(a, "src/app/x.ts", [{ chunkIndex: 0, content: "widget widget" }]);
+    const b = db.upsertFile(fileRecord("src/apple/y.ts"));
+    db.insertChunks(b, "src/apple/y.ts", [{ chunkIndex: 0, content: "widget widget" }]);
+
+    const scoped = searchIndexed({ db, query: "widget", limit: 10, dir: "src/app" });
+    expect(scoped.results.map((r) => r.path)).toEqual(["src/app/x.ts"]);
+  });
+
+  it("does not under-fill the budget when the top-ranked hits are out of scope", () => {
+    // Many out-of-scope matches that rank above the in-scope file; the probe
+    // must reach past them so the scoped query still fills its budget.
+    const inScopeId = db.upsertFile(fileRecord("src/target.ts"));
+    db.insertChunks(inScopeId, "src/target.ts", [
+      { chunkIndex: 0, content: "widget widget widget" },
+    ]);
+    for (let i = 0; i < 20; i++) {
+      const outId = db.upsertFile(fileRecord(`vendor/f${i}.ts`));
+      db.insertChunks(outId, `vendor/f${i}.ts`, [
+        { chunkIndex: 0, content: "widget widget widget" },
+      ]);
+    }
+    const out = searchIndexed({ db, query: "widget", limit: 5, dir: "src" });
+    expect(out.results.map((r) => r.path)).toEqual(["src/target.ts"]);
+    expect(out.truncated).toBe(false);
+  });
+
   it("clamps a missing or non-positive limit to at least 1", () => {
     const id = db.upsertFile(fileRecord("a.ts"));
     db.insertChunks(id, "a.ts", [{ chunkIndex: 0, content: "alpha beta" }]);

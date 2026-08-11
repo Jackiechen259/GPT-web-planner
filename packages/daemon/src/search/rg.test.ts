@@ -97,6 +97,13 @@ describe("clampMaxResults", () => {
     expect(clampMaxResults(undefined, { defaultMaxResults: 10, hardMaxResults: 20 })).toBe(10);
     expect(clampMaxResults(999, { defaultMaxResults: 10, hardMaxResults: 20 })).toBe(20);
   });
+
+  it("degrades malformed/non-finite input to the default instead of NaN", () => {
+    expect(clampMaxResults(NaN)).toBe(50);
+    expect(clampMaxResults(Infinity)).toBe(50);
+    expect(clampMaxResults("abc" as unknown as number)).toBe(50);
+    expect(clampMaxResults("10" as unknown as number)).toBe(50);
+  });
 });
 
 describe("resolveLanguageFilter", () => {
@@ -155,6 +162,15 @@ describe("buildRgArgs", () => {
   it("caps --max-count at the hard limit plus one", () => {
     const args = buildRgArgs("rg", "/repo", "x", { maxResults: 500 });
     expect(args[args.indexOf("--max-count") + 1]).toBe("201");
+  });
+
+  it("degrades a malformed max-count to the default, never NaN", () => {
+    // A NaN `--max-count` makes rg exit 2; a malformed budget must fall back
+    // to the default 51 (cap 50 + the truncation probe) in the argv.
+    const args = buildRgArgs("rg", "/repo", "x", {
+      maxResults: "abc" as unknown as number,
+    });
+    expect(args[args.indexOf("--max-count") + 1]).toBe("51");
   });
 
   it("keeps user text strictly positional after `--` — no flag injection", () => {

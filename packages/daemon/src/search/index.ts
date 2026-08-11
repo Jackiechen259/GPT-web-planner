@@ -18,6 +18,7 @@
  * The response shape is `{ engine, query, results, totalResults, truncated,
  * limits }` per §19.4/§50.
  */
+import { relative } from "node:path";
 import { HARD_MAX_SEARCH_RESULTS, MAX_SEARCH_RESULTS } from "@repobridge/shared";
 import type { Repository } from "@repobridge/shared";
 import type { IndexDb } from "../indexer/db.js";
@@ -75,9 +76,15 @@ export interface SearchCodeDeps {
   findRg?: (log: Logger) => Promise<RipgrepDiscovery>;
 }
 
-/** Clamps the requested budget to `[1, hard]` (§50 default 50 / hard 200). */
+/**
+ * Clamps the requested budget to `[1, hard]` (§50 default 50 / hard 200).
+ * Malformed or non-finite input (`NaN`, a string from a lax MCP client, …)
+ * degrades to the default instead of producing a `NaN` that would reach
+ * ripgrep's `--max-count`.
+ */
 export function clampSearchLimit(maxResults: number | undefined): number {
-  const requested = maxResults === undefined ? MAX_SEARCH_RESULTS : Math.floor(maxResults);
+  const requested =
+    maxResults === undefined || !Number.isFinite(maxResults) ? MAX_SEARCH_RESULTS : Math.floor(maxResults);
   return Math.min(Math.max(1, requested), HARD_MAX_SEARCH_RESULTS);
 }
 
@@ -138,23 +145,33 @@ export async function searchCode(deps: SearchCodeDeps, input: SearchCodeInput): 
     });
   }
 
-  return ftsResponse(deps, input, query, maxResults, limits);
+  return ftsResponse(deps, input, query, maxResults, limits, scopePath);
 }
 
-/** Builds the discovery-grade FTS response (also the no-ripgrep fallback). */
+/**
+ * Builds the discovery-grade FTS response (also the no-ripgrep fallback). The
+ * sandbox-resolved `scopePath` is honoured exactly like ripgrep's: results
+ * whose repo-relative path is under it are returned, so a `path`-scoped query
+ * never silently widens to the whole repository.
+ */
 function ftsResponse(
   deps: SearchCodeDeps,
   input: SearchCodeInput,
   query: string,
   maxResults: number,
   limits: SearchResponse["limits"],
+  scopePath: string,
 ): SearchResponse {
   const warnings: string[] = [];
   let results: FtsHit[] = [];
   let truncated = false;
 
   if (deps.db !== null) {
-    const outcome = searchIndexed({ db: deps.db, query, limit: maxResults, scope: "all" });
+    // FTS hits carry repo-relative paths; derive the repo-relative scope prefix
+    // from the resolved absolute scope. The root itself needs no filtering.
+    const rel = relative(deps.repository.canonicalRootPath, scopePath).replace(/\\/g, "/");
+    const dir = rel === "." ? "" : rel;
+    const outcome = searchIndexed({ db: deps.db, query, limit: maxResults, scope: "all", dir });
     results = outcome.results;
     truncated = outcome.truncated;
   } else {

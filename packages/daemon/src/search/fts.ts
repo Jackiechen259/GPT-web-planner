@@ -20,6 +20,7 @@
  *
  * `scope` selects the sources: `"symbols"` (names only), `"paths"`
  * (content/path FTS only) or `"all"` (default — both, deduped by path).
+ * `dir` narrows hits to a repo-relative directory (path-prefix filter).
  *
  * The function is synchronous (bun:sqlite calls are synchronous); the service
  * layer stays `async` for ripgrep.
@@ -35,6 +36,13 @@ export interface SearchIndexedOptions {
   /** Soft budget; truncation is detected by probing one extra result. */
   limit?: number;
   scope?: FtsScope;
+  /**
+   * Repo-relative directory scope (forward slashes, e.g. `"src/lib"`). When
+   * set, only hits whose path is this file or a descendant directory are
+   * returned — mirroring ripgrep's `scopePath`. Omitted/empty means the whole
+   * repository (no filtering).
+   */
+  dir?: string;
 }
 
 /** A discovery hit. `line` is present for symbol matches. */
@@ -57,7 +65,13 @@ export function searchIndexed(options: SearchIndexedOptions): FtsSearchOutcome {
   const { db, query } = options;
   const limit = Math.max(1, Math.floor(options.limit ?? MAX_SEARCH_RESULTS));
   const scope = options.scope ?? "all";
-  const want = limit + 1; // one extra to detect truncation
+  const dir = options.dir;
+  const dirActive = dir !== undefined && dir !== "";
+  const inScope = (path: string): boolean => !dirActive || path === dir || path.startsWith(`${dir}/`);
+
+  // When a directory scope filters hits, probe extra candidates per source so
+  // out-of-scope matches cannot starve the budget (truncation stays a probe).
+  const want = dirActive ? (limit + 1) * 4 : limit + 1;
 
   const content =
     scope === "all" || scope === "paths" ? db.searchFts(query, want) : [];
@@ -67,6 +81,7 @@ export function searchIndexed(options: SearchIndexedOptions): FtsSearchOutcome {
   const results: FtsHit[] = [];
   const seen = new Set<string>();
   const add = (hit: FtsHit): void => {
+    if (!inScope(hit.path)) return;
     if (seen.has(hit.path)) return;
     seen.add(hit.path);
     results.push(hit);

@@ -72,6 +72,11 @@ export async function validateRipgrepBinary(binaryPath: string, log: Logger): Pr
 
     child.stdout.on("data", (d: Buffer) => (stdout += d.toString()));
     child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
+    // Both streams are consumed via `data` events here; a stream error must
+    // not surface as an uncaught exception in the long-lived daemon. It is
+    // non-fatal — the `close` handler below decides the probe outcome.
+    child.stdout.on("error", () => {});
+    child.stderr.on("error", () => {});
     child.on("error", (err) => {
       clearTimeout(timer);
       log.debug("ripgrep candidate could not be spawned", {

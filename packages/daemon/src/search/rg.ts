@@ -106,12 +106,16 @@ export interface RgLimits {
 
 /**
  * Clamps a requested result budget to `[1, hard]` (§50: default 50, hard 200).
- * Pure, so tests can assert the cap without spawning ripgrep.
+ * Pure, so tests can assert the cap without spawning ripgrep. Malformed or
+ * non-finite input (`NaN`, a string from a lax MCP client, …) degrades to the
+ * default instead of producing a `NaN` that would reach `--max-count` and make
+ * ripgrep exit 2.
  */
 export function clampMaxResults(maxResults: number | undefined, limits: RgLimits = {}): number {
   const soft = limits.defaultMaxResults ?? MAX_SEARCH_RESULTS;
   const hard = limits.hardMaxResults ?? HARD_MAX_SEARCH_RESULTS;
-  const requested = maxResults === undefined ? soft : Math.floor(maxResults);
+  const requested =
+    maxResults === undefined || !Number.isFinite(maxResults) ? soft : Math.floor(maxResults);
   return Math.min(Math.max(1, requested), hard);
 }
 
@@ -348,6 +352,9 @@ export async function searchWithRipgrep(
 
   let stderr = "";
   child.stderr.on("data", (d: Buffer) => (stderr += d.toString()));
+  // A stderr stream error must never surface as an uncaught exception in the
+  // long-lived daemon; it is non-fatal (exit handling below decides outcomes).
+  child.stderr.on("error", () => {});
 
   let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
   const exited = new Promise<{ code: number | null; spawnError: Error | null }>((resolve) => {
