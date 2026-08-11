@@ -116,6 +116,29 @@ export interface SymbolSearchResult {
   signature?: string;
 }
 
+/** One `imports` row of a file (used by the dependency graph builder). */
+export interface FileImportRow {
+  target: string;
+  /** Set when best-effort local resolution succeeded (id of the resolved file). */
+  resolvedFileId?: string;
+  importKind?: string;
+  /** 1-based line of the import statement. */
+  line?: number;
+}
+
+/** A dependency neighbor (the file on the other side of an edge). */
+export interface DependencyNeighbor {
+  id: string;
+  path: string;
+}
+
+/** One `symbol_references` hit (path + line of the referencing file). */
+export interface SymbolRefRow {
+  path: string;
+  /** 1-based line, when the reference indexer recorded one. */
+  line?: number;
+}
+
 /** One symbol row of a file, as returned by `getSymbolsForFile`. */
 export interface FileSymbolRow {
   name: string;
@@ -175,6 +198,38 @@ export interface IndexDb {
   findSymbols(query: string, kind?: string, maxResults?: number): SymbolSearchResult[];
   /** Page of all files ordered by path (used by the post-walk symbol pass). */
   getFiles(limit: number, offset: number): FileRow[];
+
+  /** Phase-4c dependency/reference extension points (plan §16, §23). */
+  /** The file's import rows (resolution + kind + line), ordered by line. */
+  getImportsForFile(fileId: string): FileImportRow[];
+  /** Files this file imports (outgoing dependency edges). */
+  getOutgoingDependencies(fileId: string): DependencyNeighbor[];
+  /** Files that import this file (incoming dependency edges). */
+  getIncomingDependencies(fileId: string): DependencyNeighbor[];
+  /** Removes a file's outgoing dependency edges (watcher edge rebuild). */
+  deleteOutgoingDependencies(fileId: string): void;
+  /** Empties the whole `dependencies` table (full-graph build is delete-then-insert). */
+  clearDependencies(): void;
+  /** All dependency edges as repo-relative paths (bounded cycle detection). */
+  getAllDependencyEdges(): { sourcePath: string; targetPath: string }[];
+  /** Every symbol (id/name/fileId) — feeds the reference indexer's name map. */
+  getAllSymbols(): { id: number; name: string; fileId: string }[];
+  /** Batch-inserts `symbol_references` rows (caller dedupes in memory). */
+  insertSymbolReferences(batch: readonly { symbolId: number; fileId: string; line?: number }[]): void;
+  /** Removes references where the *referencing* file is `fileId`. */
+  deleteReferencesByFile(fileId: string): void;
+  /**
+   * Indexed reference lookup by symbol name (exact or `%substring%`), with an
+   * optional repo-relative path prefix filter, ordered by path then line.
+   */
+  searchSymbolReferences(
+    name: string,
+    substring: boolean,
+    pathPrefix: string | undefined,
+    limit: number,
+  ): SymbolRefRow[];
+  /** Reads a single source line (1-based) from a file's stored chunks. */
+  getSourceLine(filePath: string, line: number): string | undefined;
 
   /** Appends chunks + FTS rows for a file (the file row must exist). */
   insertChunks(fileId: string, path: string, chunks: readonly Chunk[]): void;
@@ -356,7 +411,49 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
      VALUES (?, ?, ?, ?, ?)`,
   );
   const stmtInsertDependency = prepare(
-    `INSERT INTO dependencies (source_file_id, target_file_id, kind) VALUES (?, ?, ?)`,
+    // OR IGNORE: multi-line imports of the same module collapse to one edge via
+    // the UNIQUE(source_file_id, target_file_id) constraint (plan §16).
+    "INSERT OR IGNORE INTO dependencies (source_file_id, target_file_id, kind) VALUES (?, ?, ?)",
+  );
+  const stmtInsertSymbolReference = prepare(
+    "INSERT INTO symbol_references (symbol_id, file_id, line) VALUES (?, ?, ?)",
+  );
+  const stmtDeleteReferencesByFile = prepare("DELETE FROM symbol_references WHERE file_id = ?");
+  const stmtGetImportsByFile = prepare(
+    "SELECT target, resolved_file_id, import_kind, line FROM imports WHERE source_file_id = ? ORDER BY line, target",
+  );
+  const stmtGetOutgoingDeps = prepare(
+    "SELECT f.id AS id, f.path AS path FROM dependencies d JOIN files f ON f.id = d.target_file_id WHERE d.source_file_id = ? ORDER BY f.path",
+  );
+  const stmtGetIncomingDeps = prepare(
+    "SELECT f.id AS id, f.path AS path FROM dependencies d JOIN files f ON f.id = d.source_file_id WHERE d.target_file_id = ? ORDER BY f.path",
+  );
+  const stmtDeleteOutgoingDeps = prepare("DELETE FROM dependencies WHERE source_file_id = ?");
+  const stmtGetAllDeps = prepare(
+    `SELECT s.path AS source_path, t.path AS target_path
+     FROM dependencies d
+     JOIN files s ON s.id = d.source_file_id
+     JOIN files t ON t.id = d.target_file_id
+     ORDER BY s.path, t.path`,
+  );
+  const stmtGetAllSymbols = prepare("SELECT id, name, file_id FROM symbols ORDER BY id");
+  const stmtSearchSymbolRefsExact = prepare(
+    `SELECT DISTINCT f.path AS path, sr.line AS line
+     FROM symbol_references sr
+     JOIN symbols s ON s.id = sr.symbol_id
+     JOIN files f ON f.id = sr.file_id
+     WHERE s.name = ? AND (? IS NULL OR f.path = ? OR f.path LIKE ? ESCAPE '\\')
+     ORDER BY f.path, sr.line
+     LIMIT ?`,
+  );
+  const stmtSearchSymbolRefsSubstring = prepare(
+    `SELECT DISTINCT f.path AS path, sr.line AS line
+     FROM symbol_references sr
+     JOIN symbols s ON s.id = sr.symbol_id
+     JOIN files f ON f.id = sr.file_id
+     WHERE s.name LIKE ? ESCAPE '\\' AND (? IS NULL OR f.path = ? OR f.path LIKE ? ESCAPE '\\')
+     ORDER BY f.path, sr.line
+     LIMIT ?`,
   );
   const stmtSetMetadata = prepare(
     "INSERT INTO index_metadata (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -618,6 +715,91 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
         unknown
       >[];
       return rows.map(rowToFile);
+    },
+
+    getImportsForFile(fileId: string): FileImportRow[] {
+      const rows = stmtGetImportsByFile.all(fileId) as {
+        target: string;
+        resolved_file_id: string | null;
+        import_kind: string | null;
+        line: number | null;
+      }[];
+      return rows.map((r) => ({
+        target: r.target,
+        resolvedFileId: r.resolved_file_id === null ? undefined : r.resolved_file_id,
+        importKind: r.import_kind === null ? undefined : r.import_kind,
+        line: r.line === null ? undefined : r.line,
+      }));
+    },
+
+    getOutgoingDependencies(fileId: string): DependencyNeighbor[] {
+      return stmtGetOutgoingDeps.all(fileId) as DependencyNeighbor[];
+    },
+
+    getIncomingDependencies(fileId: string): DependencyNeighbor[] {
+      return stmtGetIncomingDeps.all(fileId) as DependencyNeighbor[];
+    },
+
+    deleteOutgoingDependencies(fileId: string): void {
+      stmtDeleteOutgoingDeps.run(fileId);
+    },
+
+    clearDependencies(): void {
+      db.run("DELETE FROM dependencies");
+    },
+
+    getAllDependencyEdges(): { sourcePath: string; targetPath: string }[] {
+      const rows = stmtGetAllDeps.all() as { source_path: string; target_path: string }[];
+      return rows.map((r) => ({ sourcePath: r.source_path, targetPath: r.target_path }));
+    },
+
+    getAllSymbols(): { id: number; name: string; fileId: string }[] {
+      const rows = stmtGetAllSymbols.all() as { id: number; name: string; file_id: string }[];
+      return rows.map((r) => ({ id: r.id, name: r.name, fileId: r.file_id }));
+    },
+
+    insertSymbolReferences(batch: readonly { symbolId: number; fileId: string; line?: number }[]): void {
+      if (batch.length === 0) return;
+      withTransaction(() => {
+        for (const ref of batch) {
+          stmtInsertSymbolReference.run(ref.symbolId, ref.fileId, ref.line ?? null);
+        }
+      });
+    },
+
+    deleteReferencesByFile(fileId: string): void {
+      stmtDeleteReferencesByFile.run(fileId);
+    },
+
+    searchSymbolReferences(
+      name: string,
+      substring: boolean,
+      pathPrefix: string | undefined,
+      limit: number,
+    ): SymbolRefRow[] {
+      const stmt = substring ? stmtSearchSymbolRefsSubstring : stmtSearchSymbolRefsExact;
+      const rows = stmt.all(
+        substring ? `%${name.replace(/[\\%_]/g, (m) => `\\${m}`)}%` : name,
+        pathPrefix ?? null,
+        pathPrefix ?? null,
+        pathPrefix === undefined ? null : `${pathPrefix.replace(/[\\%_]/g, (m) => `\\${m}`)}%`,
+        Math.max(1, Math.floor(limit)),
+      ) as { path: string; line: number | null }[];
+      return rows.map((r) => ({ path: r.path, line: r.line === null ? undefined : r.line }));
+    },
+
+    getSourceLine(filePath: string, line: number): string | undefined {
+      if (!Number.isFinite(line) || line < 1) return undefined;
+      const chunks = dbHandle.getFileChunks(filePath);
+      let consumed = 0;
+      for (const chunk of chunks) {
+        const lines = chunk.content.split("\n");
+        if (consumed + lines.length >= line) {
+          return lines[line - consumed - 1];
+        }
+        consumed += lines.length;
+      }
+      return undefined;
     },
 
     insertChunks(fileId: string, path: string, chunks: readonly Chunk[]): void {

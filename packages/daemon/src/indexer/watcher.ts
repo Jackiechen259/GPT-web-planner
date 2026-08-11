@@ -30,6 +30,7 @@ import {
 import type { IndexDb } from "./db.js";
 import { indexFile } from "./scanner.js";
 import { extractAndStoreSymbols, SYMBOL_MAX_BYTES } from "../symbols/index.js";
+import { updateFileDependencies } from "../dependency/index.js";
 
 export type WatcherEvent = "add" | "change" | "unlink" | "addDir" | "unlinkDir";
 export type WatcherAction = "indexed" | "deleted" | "removed" | "none";
@@ -235,12 +236,18 @@ export function createWatcher(options: WatcherOptions): Watcher {
         ) {
           try {
             const source = result.chunks.map((c) => c.content).join("\n");
-            await extractAndStoreSymbols({
+            const store = await extractAndStoreSymbols({
               db,
               fileRecord: result.record,
               source,
               language: result.record.language,
             });
+            if (store.ok) {
+              // Rebuild this file's outgoing dependency edges from the freshly
+              // stored, resolved imports (delete-then-insert — no stale edges).
+              const file = db.getFileByPath(result.record.path);
+              if (file !== null) updateFileDependencies(db, file.id);
+            }
           } catch (err) {
             // Symbol extraction must never take a content update down.
             log.warn("watcher: symbol re-extraction failed", { rel, error: errMessage(err) });

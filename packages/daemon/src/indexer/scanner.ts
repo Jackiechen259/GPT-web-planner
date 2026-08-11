@@ -42,6 +42,7 @@ import {
   type IndexDb,
 } from "./db.js";
 import { runSymbolPass } from "../symbols/index.js";
+import { buildDependencyGraph, findCycles, populateSymbolReferences } from "../dependency/index.js";
 
 /** Number of files written per transaction batch. */
 export const BATCH_SIZE = 500;
@@ -62,6 +63,9 @@ export const PARSE_PHASE_PERCENT = 70;
 /** "Building symbols" phase percent range (climbs as files are processed). */
 export const SYMBOL_PHASE_START_PERCENT = 74;
 export const SYMBOL_PHASE_END_PERCENT = 87;
+/** "Building dependencies" phase percent range (graph, then references). */
+export const DEPENDENCY_PHASE_START_PERCENT = 88;
+export const DEPENDENCY_PHASE_END_PERCENT = 90;
 /** Cap on collected per-file errors (keeps memory bounded on broken trees). */
 export const MAX_ERRORS = 1000;
 /** Text chunks per file: 200 lines, no overlap (documented in the report). */
@@ -117,6 +121,10 @@ export interface ScanSummary {
   symbolsExtracted: number;
   /** Import statements stored by the "Building symbols" pass. */
   importsExtracted: number;
+  /** Dependency edges stored by the "Building dependencies" phase. */
+  dependenciesExtracted: number;
+  /** Symbol-reference rows stored by the "Building dependencies" phase. */
+  symbolReferencesExtracted: number;
 }
 
 /** Result of reading + classifying a single file, shared with the watcher. */
@@ -290,6 +298,8 @@ export async function scanRepository(options: ScanRepositoryOptions): Promise<Sc
     batchFlushes: 0,
     symbolsExtracted: 0,
     importsExtracted: 0,
+    dependenciesExtracted: 0,
+    symbolReferencesExtracted: 0,
   };
 
   try {
@@ -432,8 +442,44 @@ export async function scanRepository(options: ScanRepositoryOptions): Promise<Sc
     importsExtracted: summary.importsExtracted,
   });
 
-  // "Building dependencies" remains plumbing-only in this task (plan §16 deps).
-  onProgress("Building dependencies", 0);
+  // === "Building dependencies" (graph + references, plan §16/§23) ============
+  // Two bounded sub-passes climb the phase's percent range: the dependency
+  // graph is derived from the stored resolved imports, then the lightweight
+  // symbol-reference indexer name-matches every file against all symbols. Both
+  // are best-effort/approximate by design (see the dependency module docs).
+  const dependencyPhaseSpan = DEPENDENCY_PHASE_END_PERCENT - DEPENDENCY_PHASE_START_PERCENT;
+  const graphHalf = Math.max(1, Math.floor(dependencyPhaseSpan / 2));
+  const graph = buildDependencyGraph({
+    db,
+    total: inserted,
+    onProgress: (fraction) =>
+      onProgress(
+        "Building dependencies",
+        DEPENDENCY_PHASE_START_PERCENT + Math.floor(fraction * graphHalf),
+      ),
+  });
+  const refs = populateSymbolReferences({
+    db,
+    total: inserted,
+    onProgress: (fraction) =>
+      onProgress(
+        "Building dependencies",
+        DEPENDENCY_PHASE_START_PERCENT + graphHalf + Math.floor(fraction * (dependencyPhaseSpan - graphHalf)),
+      ),
+  });
+  const cycles = findCycles(db);
+  summary.dependenciesExtracted = graph.edges;
+  summary.symbolReferencesExtracted = refs.references;
+  db.setMetadata("dependency_count", String(graph.edges));
+  db.setMetadata("symbol_reference_count", String(refs.references));
+  db.setMetadata("cycle_count", String(cycles.length));
+  log.info("dependency pass complete", {
+    repository: repository.id,
+    edges: graph.edges,
+    filesWithEdges: graph.filesProcessed,
+    symbolReferences: refs.references,
+    cycles: cycles.length,
+  });
 
   // Finalise: persist counts + timing metadata.
   onProgress("Finalising", 90);
