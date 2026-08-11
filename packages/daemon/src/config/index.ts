@@ -22,6 +22,12 @@ export interface DaemonConfig {
   readonly appDataDir: string;
   /** Minimum log level to emit. Defaults to "info". */
   readonly logLevel: LogLevel;
+  /**
+   * Explicit path to a ripgrep binary (plan §14 discovery order: config →
+   * app-managed → PATH). Undefined lets discovery fall through to the
+   * app-managed location and then the system PATH.
+   */
+  readonly rgPath?: string;
 }
 
 /** Raw CLI flag values before parsing/merging. */
@@ -30,6 +36,7 @@ export interface CliOptions {
   host?: string;
   logLevel?: string;
   dataDir?: string;
+  rgPath?: string;
 }
 
 /** Thrown when configuration is invalid; the entrypoint reports it and exits non-zero. */
@@ -47,6 +54,7 @@ const VALUE_FLAGS: Readonly<Record<string, keyof CliOptions>> = {
   "--host": "host",
   "--log-level": "logLevel",
   "--data-dir": "dataDir",
+  "--rg-path": "rgPath",
 };
 
 /** Default daemon data directory: `<os homedir>/.repobridge`. */
@@ -119,6 +127,7 @@ export function loadConfig(args: readonly string[], options: LoadConfigOptions =
   const port = parsePort(cli.port ?? env.REPOBRIDGE_PORT ?? String(DEFAULT_MCP_PORT));
   const appDataDir = cli.dataDir ?? env.REPOBRIDGE_DATA_DIR ?? defaultDataDir();
   const logLevel = parseLogLevel(cli.logLevel ?? env.REPOBRIDGE_LOG_LEVEL ?? "info");
+  const rgPath = cli.rgPath ?? env.REPOBRIDGE_RG_PATH;
 
-  return Object.freeze({ host, port, appDataDir, logLevel });
+  return Object.freeze({ host, port, appDataDir, logLevel, rgPath });
 }

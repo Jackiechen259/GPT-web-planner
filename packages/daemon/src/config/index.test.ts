@@ -52,6 +52,26 @@ describe("config precedence", () => {
     expect(config.logLevel).toBe("trace");
   });
 
+  it("reads an explicit ripgrep path from a CLI flag", () => {
+    const config = loadConfig(["--rg-path", "C:\\tools\\rg.exe"], { env: EMPTY_ENV });
+    expect(config.rgPath).toBe("C:\\tools\\rg.exe");
+  });
+
+  it("reads an explicit ripgrep path from the environment", () => {
+    const config = loadConfig([], { env: { REPOBRIDGE_RG_PATH: "/opt/rg/bin/rg" } });
+    expect(config.rgPath).toBe("/opt/rg/bin/rg");
+  });
+
+  it("lets a CLI ripgrep path override the environment", () => {
+    const config = loadConfig(["--rg-path=cli-rg"], { env: { REPOBRIDGE_RG_PATH: "env-rg" } });
+    expect(config.rgPath).toBe("cli-rg");
+  });
+
+  it("defaults the ripgrep path to undefined", () => {
+    const config = loadConfig([], { env: EMPTY_ENV });
+    expect(config.rgPath).toBeUndefined();
+  });
+
   it("ignores unknown flags for forward compatibility", () => {
     const config = loadConfig(["--unknown-flag", "value"], { env: EMPTY_ENV });
     expect(config.port).toBe(DEFAULT_MCP_PORT);

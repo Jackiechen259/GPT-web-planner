@@ -105,6 +105,17 @@ export interface FtsResult {
   snippet: string;
 }
 
+/** A symbol matching a name-prefix lookup (used by discovery search). */
+export interface SymbolSearchResult {
+  /** Repo-relative path of the file declaring the symbol. */
+  path: string;
+  name: string;
+  kind: string;
+  /** 1-based start line, when the extractor recorded one. */
+  line?: number;
+  signature?: string;
+}
+
 export interface IndexStats {
   files: number;
   symbols: number;
@@ -150,6 +161,11 @@ export interface IndexDb {
   getStats(): IndexStats;
   /** FTS search; returns matching paths + snippets, empty for empty/invalid queries. */
   searchFts(query: string, limit: number): FtsResult[];
+  /**
+   * Prefix search over symbol names (`LIKE 'prefix%'`, ESCAPE-aware). Empty or
+   * punctuation-only prefixes return []. Used by discovery search (§14.2).
+   */
+  searchSymbols(prefix: string, limit: number): SymbolSearchResult[];
 
   /** Runs `fn` inside a transaction (reentrant; nested calls join the outer one). */
   withTransaction<T>(fn: () => T): T;
@@ -308,6 +324,14 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
   const stmtGetMetadata = db.query("SELECT value FROM index_metadata WHERE key = ?");
   const stmtGetFileIdsByPrefix = db.query(
     "SELECT id FROM files WHERE path = ? OR path LIKE ? ESCAPE '\\'",
+  );
+  const stmtSearchSymbols = db.query(
+    `SELECT f.path AS path, s.name AS name, s.kind AS kind,
+            s.start_line AS start_line, s.signature AS signature
+     FROM symbols s JOIN files f ON f.id = s.file_id
+     WHERE s.name LIKE ? ESCAPE '\\'
+     ORDER BY s.name
+     LIMIT ?`,
   );
 
   // Record the schema version on open so future migrations can detect stale
@@ -528,6 +552,26 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
         // must never take the daemon down — degrade to no results.
         return [];
       }
+    },
+
+    searchSymbols(prefix: string, limit: number): SymbolSearchResult[] {
+      const trimmed = prefix.trim();
+      if (trimmed === "") return [];
+      const escaped = trimmed.replace(/[\\%_]/g, (m) => `\\${m}`);
+      const rows = stmtSearchSymbols.all(`${escaped}%`, Math.max(1, Math.floor(limit))) as {
+        path: string;
+        name: string;
+        kind: string;
+        start_line: number | null;
+        signature: string | null;
+      }[];
+      return rows.map((r) => ({
+        path: r.path,
+        name: r.name,
+        kind: r.kind,
+        line: r.start_line === null ? undefined : r.start_line,
+        signature: r.signature === null ? undefined : r.signature,
+      }));
     },
 
     withTransaction,
