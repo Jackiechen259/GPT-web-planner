@@ -1,6 +1,12 @@
 packages:
   - apps/*
   - packages/*
+overrides:
+  # bun-types declares `@types/node: "*"`, which pnpm resolved to v26 while the
+  # rest of the daemon's program resolves node types to v24. Two @types/node
+  # copies in one program break ambient node module merging (ChildProcess loses
+  # `on`). Pin bun-types to the same version the workspace already uses.
+  "bun-types>@types/node": "24.13.3"
 allowBuilds:
   esbuild: true
 minimumReleaseAgeExclude:

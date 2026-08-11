@@ -155,7 +155,7 @@ function hashFileStream(absPath: string): Promise<string> {
   return new Promise<string>((resolve, reject) => {
     const hash = createHash("sha256");
     const stream = createReadStream(absPath, { highWaterMark: 64 * 1024 });
-    stream.on("data", (chunk: Buffer) => hash.update(chunk));
+    stream.on("data", (chunk) => hash.update(chunk));
     stream.on("error", reject);
     stream.on("end", () => resolve(hash.digest("hex")));
   });
