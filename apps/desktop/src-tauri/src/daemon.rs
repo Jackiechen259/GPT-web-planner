@@ -108,7 +108,10 @@ pub fn daemon_status(state: State<'_, Arc<DaemonManager>>) -> DaemonStatus {
 /// Launches the bundled daemon sidecar on the given port and reports its
 /// status. Health polling happens on a background thread so the UI can render
 /// the "Starting" state immediately; the state flips to "Running" (or
-/// "Failed") when the poll completes. Idempotent: no-op if already running.
+/// "Failed") when the poll completes. Idempotent: no-op if already starting or
+/// running, even under concurrent invocations (React StrictMode double-effect
+/// in dev) — the live-check, spawn and store are atomic under the manager's
+/// child lock.
 #[tauri::command]
 pub fn start_daemon(
     state: State<'_, Arc<DaemonManager>>,
@@ -116,9 +119,6 @@ pub fn start_daemon(
 ) -> Result<DaemonStatus, String> {
     if port < 1024 {
         return Err(format!("port {port} is reserved; pick a port >= 1024"));
-    }
-    if state.has_child() {
-        return Ok(state.status());
     }
 
     let sidecar =
@@ -144,21 +144,27 @@ pub fn start_daemon(
         command.creation_flags(CREATE_NO_WINDOW);
     }
 
-    let child = command
-        .spawn()
-        .map_err(|err| format!("failed to start daemon: {err}"))?;
-    let pid = child.id();
-    state.store_child(child);
+    // A concurrent second start no-ops here (spawn is never even attempted),
+    // so a port-losing process can never be spawned and its dead handle can
+    // never overwrite a live child.
+    let Some((pid, ())) = state.spawn_if_idle(|| {
+        let child = command
+            .spawn()
+            .map_err(|err| format!("failed to start daemon: {err}"))?;
+        Ok((child, ()))
+    })?
+    else {
+        return Ok(state.status());
+    };
     state.apply(StatusEvent::Spawned { pid, port });
 
     // Health polling off the main thread — the command returns immediately.
+    // The result is applied only if this manager still owns the child, so a
+    // user-initiated stop that runs while we poll is never overwritten by a
+    // stale "Running"/"Failed" (the child lock is gone by then).
     let manager = Arc::clone(state.inner());
-    std::thread::spawn(move || match poll_health(port, HEALTH_TIMEOUT) {
-        Ok(()) => manager.apply(StatusEvent::HealthOk),
-        Err(err) => {
-            kill_child(&manager);
-            manager.apply(StatusEvent::HealthFailed(err));
-        }
+    std::thread::spawn(move || {
+        manager.apply_health_result(poll_health(port, HEALTH_TIMEOUT));
     });
 
     Ok(state.status())
