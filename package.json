@@ -6,7 +6,7 @@
   "description": "RepoBridge — local read-only code intelligence for ChatGPT Web via a local MCP daemon.",
   "packageManager": "pnpm@11.13.1",
   "engines": {
-    "node": ">=20"
+    "node": ">=20.19.0"
   },
   "scripts": {
     "lint": "pnpm -r lint",

@@ -15,6 +15,9 @@ import {
   MAX_SEARCH_RESULTS,
   MCP_ENDPOINT_PATH,
   MCP_HOST,
+  findReferencesInputSchema,
+  findSymbolInputSchema,
+  getGitLogInputSchema,
   readFileInputSchema,
   searchCodeInputSchema,
   sensitiveFileDeniedSchema,
@@ -60,53 +63,129 @@ describe("sensitive-file and ignore patterns", () => {
 });
 
 describe("read_file input schema", () => {
-  it("applies defaults for optional fields", () => {
-    const result = readFileInputSchema.parse({ repositoryId: "repo-1", path: "src/main.ts" });
-    expect(result.maxLines).toBe(400);
-    expect(result.startLine).toBeUndefined();
+  it("parses repo_id and path, leaving the line range optional", () => {
+    const result = readFileInputSchema.parse({ repo_id: "repo-1", path: "src/main.ts" });
+    expect(result.start_line).toBeUndefined();
+    expect(result.end_line).toBeUndefined();
   });
 
-  it("rejects negative line counts", () => {
+  it("accepts start_line/end_line", () => {
+    const result = readFileInputSchema.parse({
+      repo_id: "repo-1",
+      path: "a",
+      start_line: 10,
+      end_line: 20,
+    });
+    expect(result.start_line).toBe(10);
+    expect(result.end_line).toBe(20);
+  });
+
+  it("rejects non-positive line numbers", () => {
     expect(() =>
-      readFileInputSchema.parse({ repositoryId: "repo-1", path: "a", maxLines: -1 }),
+      readFileInputSchema.parse({ repo_id: "repo-1", path: "a", start_line: 0 }),
     ).toThrow();
-  });
-
-  it("rejects maxLines above the hard maximum", () => {
     expect(() =>
-      readFileInputSchema.parse({ repositoryId: "repo-1", path: "a", maxLines: 2000 }),
+      readFileInputSchema.parse({ repo_id: "repo-1", path: "a", end_line: -1 }),
     ).toThrow();
   });
 });
 
 describe("search_code input schema", () => {
-  it("defaults maxResults to the soft limit", () => {
-    expect(searchCodeInputSchema.parse({ repositoryId: "r", query: "fn" }).maxResults).toBe(50);
+  it("defaults max_results to the soft limit", () => {
+    expect(searchCodeInputSchema.parse({ repo_id: "r", query: "fn" }).max_results).toBe(50);
   });
 
-  it("rejects maxResults above the hard maximum", () => {
+  it("rejects max_results above the hard maximum", () => {
     expect(() =>
-      searchCodeInputSchema.parse({ repositoryId: "r", query: "fn", maxResults: 9999 }),
+      searchCodeInputSchema.parse({ repo_id: "r", query: "fn", max_results: 9999 }),
     ).toThrow();
+  });
+
+  it("accepts the optional filter fields", () => {
+    const result = searchCodeInputSchema.parse({
+      repo_id: "r",
+      query: "fn",
+      path: "src",
+      regex: true,
+      case_sensitive: false,
+      glob: "*.ts",
+      language: "typescript",
+    });
+    expect(result.path).toBe("src");
+    expect(result.regex).toBe(true);
+    expect(result.case_sensitive).toBe(false);
+    expect(result.glob).toBe("*.ts");
+    expect(result.language).toBe("typescript");
+  });
+});
+
+describe("find_symbol / find_references input schemas", () => {
+  it("find_symbol accepts kind and max_results", () => {
+    const result = findSymbolInputSchema.parse({
+      repo_id: "r",
+      query: "parse",
+      kind: "function",
+      max_results: 10,
+    });
+    expect(result.kind).toBe("function");
+    expect(result.max_results).toBe(10);
+  });
+
+  it("find_references uses the symbol field", () => {
+    const result = findReferencesInputSchema.parse({
+      repo_id: "r",
+      symbol: "parse",
+      path: "src",
+      max_results: 10,
+    });
+    expect(result.symbol).toBe("parse");
+    expect(result.path).toBe("src");
+    expect(result.max_results).toBe(10);
   });
 });
 
 describe("trace_dependencies input schema", () => {
-  it("accepts a direction enum value and a depth up to the hard maximum", () => {
-    const result = traceDependenciesInputSchema.parse({
-      repositoryId: "r",
-      path: "src/a.ts",
-      direction: "inbound",
-      maxDepth: 5,
+  it("defaults direction to dependencies and depth to the hard maximum", () => {
+    const result = traceDependenciesInputSchema.parse({ repo_id: "r", path: "src/a.ts" });
+    expect(result.direction).toBe("dependencies");
+    expect(result.depth).toBe(MAX_DEPENDENCY_DEPTH);
+  });
+
+  it("accepts both direction enum values", () => {
+    const deps = traceDependenciesInputSchema.parse({
+      repo_id: "r",
+      path: "a",
+      direction: "dependencies",
+      depth: 3,
     });
-    expect(result.direction).toBe("inbound");
-    expect(result.maxDepth).toBe(5);
+    expect(deps.direction).toBe("dependencies");
+    expect(deps.depth).toBe(3);
+
+    const dependents = traceDependenciesInputSchema.parse({
+      repo_id: "r",
+      path: "a",
+      direction: "dependents",
+      depth: 1,
+    });
+    expect(dependents.direction).toBe("dependents");
+    expect(dependents.depth).toBe(1);
   });
 
   it("rejects an invalid direction", () => {
     expect(() =>
-      traceDependenciesInputSchema.parse({ repositoryId: "r", path: "a", direction: "sideways" }),
+      traceDependenciesInputSchema.parse({ repo_id: "r", path: "a", direction: "inbound" }),
     ).toThrow();
+  });
+});
+
+describe("get_git_log input schema", () => {
+  it("applies no schema default to max_count", () => {
+    const result = getGitLogInputSchema.parse({ repo_id: "r" });
+    expect(result.max_count).toBeUndefined();
+  });
+
+  it("rejects max_count above the hard maximum", () => {
+    expect(() => getGitLogInputSchema.parse({ repo_id: "r", max_count: 101 })).toThrow();
   });
 });
 
