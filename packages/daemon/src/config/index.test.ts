@@ -72,6 +72,19 @@ describe("config precedence", () => {
     expect(config.rgPath).toBeUndefined();
   });
 
+  it("reads an explicit git path from a CLI flag and the environment", () => {
+    const fromFlag = loadConfig(["--git-path", "C:\\tools\\git.exe"], { env: EMPTY_ENV });
+    expect(fromFlag.gitPath).toBe("C:\\tools\\git.exe");
+    const fromEnv = loadConfig([], { env: { REPOBRIDGE_GIT_PATH: "/opt/git/bin/git" } });
+    expect(fromEnv.gitPath).toBe("/opt/git/bin/git");
+  });
+
+  it("lets a CLI git path override the environment and defaults to undefined", () => {
+    const cli = loadConfig(["--git-path=cli-git"], { env: { REPOBRIDGE_GIT_PATH: "env-git" } });
+    expect(cli.gitPath).toBe("cli-git");
+    expect(loadConfig([], { env: EMPTY_ENV }).gitPath).toBeUndefined();
+  });
+
   it("ignores unknown flags for forward compatibility", () => {
     const config = loadConfig(["--unknown-flag", "value"], { env: EMPTY_ENV });
     expect(config.port).toBe(DEFAULT_MCP_PORT);

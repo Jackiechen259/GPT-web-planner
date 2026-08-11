@@ -28,6 +28,13 @@ export interface DaemonConfig {
    * app-managed location and then the system PATH.
    */
   readonly rgPath?: string;
+  /**
+   * Explicit path to a git binary (plan §17 "Allow custom Git executable
+   * path"). Undefined resolves git from the system PATH. When the binary is
+   * missing the git service reports GIT_UNAVAILABLE and repository analysis
+   * keeps working.
+   */
+  readonly gitPath?: string;
 }
 
 /** Raw CLI flag values before parsing/merging. */
@@ -37,6 +44,7 @@ export interface CliOptions {
   logLevel?: string;
   dataDir?: string;
   rgPath?: string;
+  gitPath?: string;
 }
 
 /** Thrown when configuration is invalid; the entrypoint reports it and exits non-zero. */
@@ -55,6 +63,7 @@ const VALUE_FLAGS: Readonly<Record<string, keyof CliOptions>> = {
   "--log-level": "logLevel",
   "--data-dir": "dataDir",
   "--rg-path": "rgPath",
+  "--git-path": "gitPath",
 };
 
 /** Default daemon data directory: `<os homedir>/.repobridge`. */
@@ -128,6 +137,7 @@ export function loadConfig(args: readonly string[], options: LoadConfigOptions =
   const appDataDir = cli.dataDir ?? env.REPOBRIDGE_DATA_DIR ?? defaultDataDir();
   const logLevel = parseLogLevel(cli.logLevel ?? env.REPOBRIDGE_LOG_LEVEL ?? "info");
   const rgPath = cli.rgPath ?? env.REPOBRIDGE_RG_PATH;
+  const gitPath = cli.gitPath ?? env.REPOBRIDGE_GIT_PATH;
 
-  return Object.freeze({ host, port, appDataDir, logLevel, rgPath });
+  return Object.freeze({ host, port, appDataDir, logLevel, rgPath, gitPath });
 }
