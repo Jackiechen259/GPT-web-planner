@@ -1,0 +1,24 @@
+{
+  "name": "repobridge",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "RepoBridge — local read-only code intelligence for ChatGPT Web via a local MCP daemon.",
+  "packageManager": "pnpm@11.13.1",
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "lint": "pnpm -r lint",
+    "typecheck": "pnpm -r typecheck",
+    "test": "pnpm -r test",
+    "build": "pnpm -r build"
+  },
+  "devDependencies": {
+    "eslint": "^9.39.5",
+    "prettier": "^3.9.6",
+    "typescript": "^5.9.3",
+    "typescript-eslint": "^8.67.0",
+    "vitest": "^4.1.10"
+  }
+}

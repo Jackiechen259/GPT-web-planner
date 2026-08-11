@@ -1,0 +1,27 @@
+{
+  "name": "@repobridge/shared",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Shared constants, types, and schemas for RepoBridge.",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "lint": "eslint ."
+  },
+  "dependencies": {
+    "zod": "^4.4.3"
+  }
+}
