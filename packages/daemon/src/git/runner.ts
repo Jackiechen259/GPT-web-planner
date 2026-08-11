@@ -18,7 +18,7 @@
  * command names, so `git` would not be found from PATH even when installed
  * (mirrors the ripgrep note in search/rg-binary.ts).
  */
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 
 /** Default timeout for a single git command. */
 export const GIT_TIMEOUT_MS = 15_000;
@@ -111,11 +111,21 @@ export async function runGit(
   opts: RunGitOptions,
 ): Promise<GitResult> {
   return new Promise((resolve) => {
-    const child = spawn(binary, [...args], {
-      cwd: opts.cwd,
-      windowsHide: true,
-      env: opts.env,
-    });
+    // `spawn` can throw synchronously (e.g. an invalid cwd or environment
+    // object). That must resolve as a classified spawnError, never reject —
+    // the documented contract is that runGit resolves on every outcome.
+    let child: ChildProcessWithoutNullStreams;
+    try {
+      child = spawn(binary, [...args], {
+        cwd: opts.cwd,
+        windowsHide: true,
+        env: opts.env,
+      });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      resolve({ exitCode: null, stdout: "", stderr: "", timedOut: false, spawnError: message });
+      return;
+    }
 
     let stdout = "";
     let stderr = "";

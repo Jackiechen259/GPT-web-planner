@@ -20,7 +20,7 @@ import {
   truncateDiffUtf8,
 } from "./diff.js";
 import { GitArgGuardError, GitError, runGit } from "./runner.js";
-import { commitFiles, makeGitRepo } from "./fixtures.js";
+import { COMMIT_ARGS, commitFiles, hermeticGitEnv, makeGitRepo } from "./fixtures.js";
 
 const tmpDirs: string[] = [];
 function makeTmpDir(prefix: string): string {
@@ -32,7 +32,8 @@ afterAll(() => {
   for (const dir of tmpDirs) rmSync(dir, { recursive: true, force: true });
 });
 
-const run = (args: string[], opts: { cwd: string }) => runGit("git", args, opts);
+const run = (args: string[], opts: { cwd: string }) =>
+  runGit("git", args, { ...opts, env: hermeticGitEnv() });
 
 // git spawns are ~250 ms each on Windows, and a repo fixture needs several;
 // bun's default 5 s per-test timeout kills integration tests mid-fixture.
@@ -156,6 +157,24 @@ describe("getDiff against a real repository", () => {
     expect(diff.changedFiles).toEqual([{ path: "a.txt", addedLines: 1, removedLines: 1 }]);
     expect(diff.diff).toContain("a.txt");
     expect(diff.diff).not.toContain("b.txt");
+  }, GIT_TEST_TIMEOUT);
+
+  it("reports a real rename (git mv + commit) with both paths via numstat", async () => {
+    const repo = makeGitRepo();
+    commitFiles(repo, { "old.txt": "identical content\n" }, "base");
+    repo.run(["mv", "old.txt", "new.txt"]);
+    repo.run(["add", "-A"]);
+    const commit = repo.run([...COMMIT_ARGS, "commit", "-q", "-m", "rename"]);
+    expect(commit.code).toBe(0);
+
+    const diff = await getDiff(run, repo.dir, { base: "HEAD~1", head: "HEAD" });
+    // numstat -z emits `added\tdeleted\t\0old\0new\0` for a rename; parseNumstat
+    // consumes the empty-path record and reports the new path.
+    expect(diff.changedFiles).toEqual([{ path: "new.txt", addedLines: 0, removedLines: 0 }]);
+    // The unified text names both paths.
+    expect(diff.diff).toContain("rename from old.txt");
+    expect(diff.diff).toContain("rename to new.txt");
+    expect(diff.stats).toEqual({ filesChanged: 1, insertions: 0, deletions: 0 });
   }, GIT_TEST_TIMEOUT);
 
   it("truncates a diff larger than 256 KiB but keeps stats and files intact", async () => {

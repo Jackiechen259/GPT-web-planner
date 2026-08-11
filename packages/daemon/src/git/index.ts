@@ -16,7 +16,7 @@ import type { DaemonConfig } from "../config/index.js";
 import type { Logger } from "../logging/index.js";
 import { getDiff as diffInRepo, type DiffRequest, type GitDiff } from "./diff.js";
 import { getLog as logInRepo, type GitLog, type LogRequest } from "./log.js";
-import { classifyGitFailure, GitError, runGit, type GitRun } from "./runner.js";
+import { getRepoRoot, GitError, runGit, type GitRun } from "./runner.js";
 import { getStatus as statusInRepo, type GitStatus } from "./status.js";
 
 export {
@@ -109,19 +109,16 @@ export function createGitService(deps: GitServiceDeps): GitService {
   /**
    * Resolves the repository root every read runs from, failing with a precise
    * GIT_UNAVAILABLE when git is missing or the directory is not a work tree.
+   * Delegates to {@link getRepoRoot} (rev-parse --show-toplevel) so there is a
+   * single implementation of root resolution.
    */
   const requireRepoRoot = async (canonicalRoot: string): Promise<string> => {
-    const result = await run(["rev-parse", "--show-toplevel"], { cwd: canonicalRoot });
-    if (result.exitCode === 0) {
-      const root = result.stdout.trim();
-      if (root !== "") return root;
-    }
-    const failure = classifyGitFailure(result, { what: "repository root" });
-    if (failure !== null) throw failure;
+    const root = await getRepoRoot(run, canonicalRoot);
+    if (root !== null) return root;
     throw new GitError(
       "GIT_UNAVAILABLE",
       "Git is unavailable (repository root could not be resolved). Repository analysis works normally. Git-specific MCP tools are disabled.",
-      { exitCode: result.exitCode, stderr: result.stderr },
+      { exitCode: null, stderr: "not a git repository" },
     );
   };
 

@@ -28,6 +28,29 @@ export const COMMIT_ARGS = [
   "commit.gpgsign=false",
 ] as const;
 
+/** The null device path: NUL on Windows, /dev/null on POSIX. */
+const NULL_DEVICE = process.platform === "win32" ? "NUL" : "/dev/null";
+
+/**
+ * Environment for every git subprocess the tests spawn — hermetic against the
+ * developer's real global/system git config. Without this, a user-level
+ * `[diff] external`, `diff.renames`, `status.renames`, `core.quotepath`, etc.
+ * would leak in through the inherited `process.env` and change git output
+ * (even break `git diff` with an external driver), making tests non-reproducible.
+ * `GIT_CONFIG_GLOBAL` is pointed at the null device so git reads no global
+ * config, `GIT_CONFIG_NOSYSTEM=1` disables the system config, and
+ * `GIT_TERMINAL_PROMPT=0` refuses any credential/signing prompt. The identity,
+ * signing and autocrlf pins are kept separately (COMMIT_ARGS, makeGitRepo).
+ */
+export function hermeticGitEnv(): NodeJS.ProcessEnv {
+  return {
+    ...process.env,
+    GIT_CONFIG_GLOBAL: NULL_DEVICE,
+    GIT_CONFIG_NOSYSTEM: "1",
+    GIT_TERMINAL_PROMPT: "0",
+  };
+}
+
 export interface GitFixture {
   /** Absolute path of the temporary repository root. */
   dir: string;
@@ -38,7 +61,12 @@ export interface GitFixture {
 }
 
 function runIn(dir: string, args: readonly string[]): { code: number | null; stdout: string; stderr: string } {
-  const r = spawnSync("git", [...args], { cwd: dir, windowsHide: true, encoding: "utf8" });
+  const r = spawnSync("git", [...args], {
+    cwd: dir,
+    windowsHide: true,
+    encoding: "utf8",
+    env: hermeticGitEnv(),
+  });
   return { code: r.status, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
 }
 

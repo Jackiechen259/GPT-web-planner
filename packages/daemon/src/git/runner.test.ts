@@ -21,7 +21,7 @@ import {
   runGit,
   type GitResult,
 } from "./runner.js";
-import { makeGitRepo } from "./fixtures.js";
+import { hermeticGitEnv, makeGitRepo } from "./fixtures.js";
 
 const tmpDirs: string[] = [];
 function makeTmpDir(prefix: string): string {
@@ -100,8 +100,13 @@ describe("runGit against a real repository", () => {
   const repo = makeGitRepo();
   const repoDir = repo.dir;
 
+  // Hermetic env (GIT_CONFIG_GLOBAL=NUL, NOSYSTEM, no prompts) so the tests are
+  // reproducible regardless of the developer's real git config.
+  const run = (args: string[], opts: { cwd: string }) =>
+    runGit("git", args, { ...opts, env: hermeticGitEnv() });
+
   it("spawns with an argument array and parses stdout", async () => {
-    const result = await runGit("git", ["rev-parse", "--is-inside-work-tree"], { cwd: repoDir });
+    const result = await run(["rev-parse", "--is-inside-work-tree"], { cwd: repoDir });
     expect(result.exitCode).toBe(0);
     expect(result.stdout.trim()).toBe("true");
     expect(result.spawnError).toBeUndefined();
@@ -109,13 +114,12 @@ describe("runGit against a real repository", () => {
   });
 
   it("isGitRepository is true for the repo and false for a plain directory", async () => {
-    expect(await isGitRepository((a, o) => runGit("git", a, o), repoDir)).toBe(true);
+    expect(await isGitRepository(run, repoDir)).toBe(true);
     const plain = makeTmpDir("repobridge-notgit-");
-    expect(await isGitRepository((a, o) => runGit("git", a, o), plain)).toBe(false);
+    expect(await isGitRepository(run, plain)).toBe(false);
   });
 
   it("getRepoRoot resolves the repo and returns null for a plain directory", async () => {
-    const run = (a: string[], o: { cwd: string }): Promise<GitResult> => runGit("git", a, o);
     const root = await getRepoRoot(run, repoDir);
     expect(root).not.toBeNull();
     if (root !== null) expect(root.replace(/\\/g, "/")).toBe(repoDir.replace(/\\/g, "/"));
@@ -124,7 +128,7 @@ describe("runGit against a real repository", () => {
   });
 
   it("surfaces a missing binary as a spawn error (exitCode null), not a throw", async () => {
-    const result = await runGit(join(makeTmpDir("repobridge-missing-"), "no-such-git.exe"), ["--version"], { cwd: repoDir });
+    const result = await runGit(join(makeTmpDir("repobridge-missing-"), "no-such-git.exe"), ["--version"], { cwd: repoDir, env: hermeticGitEnv() });
     expect(result.exitCode).toBeNull();
     expect(result.spawnError).toBeDefined();
   });

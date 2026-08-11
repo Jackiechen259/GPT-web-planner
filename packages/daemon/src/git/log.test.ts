@@ -19,7 +19,7 @@ import {
   parseGitLog,
 } from "./log.js";
 import { GitArgGuardError, GitError, runGit } from "./runner.js";
-import { commitFiles, makeGitRepo, TEST_USER } from "./fixtures.js";
+import { commitFiles, hermeticGitEnv, makeGitRepo, TEST_USER } from "./fixtures.js";
 
 const tmpDirs: string[] = [];
 function makeTmpDir(prefix: string): string {
@@ -31,7 +31,8 @@ afterAll(() => {
   for (const dir of tmpDirs) rmSync(dir, { recursive: true, force: true });
 });
 
-const run = (args: string[], opts: { cwd: string }) => runGit("git", args, opts);
+const run = (args: string[], opts: { cwd: string }) =>
+  runGit("git", args, { ...opts, env: hermeticGitEnv() });
 
 // git spawns are ~250 ms each on Windows, and a repo fixture needs several;
 // bun's default 5 s per-test timeout kills integration tests mid-fixture.

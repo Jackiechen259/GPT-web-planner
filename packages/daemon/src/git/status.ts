@@ -104,29 +104,36 @@ export function parsePorcelainV2(output: string): GitStatus {
     }
 
     if (record.startsWith("1 ")) {
-      // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>` — path is the last field.
+      // `1 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <path>` — the 7 metadata tokens
+      // are fixed and space-separated, but the path (the final field) may itself
+      // contain spaces and is emitted verbatim (porcelain v2 -z: "pathnames are
+      // printed as is and without any quoting"). Take everything after the
+      // metadata tokens rather than the last split field, or `my file.txt`
+      // would be truncated to `file.txt`.
       const fields = record.slice(2).split(" ");
       const xy = fields[0] ?? "";
-      const path = fields[fields.length - 1];
-      if (path !== undefined) pushChanges(staged, unstaged, path, xy);
+      const path = fields.slice(7).join(" ");
+      if (path !== "") pushChanges(staged, unstaged, path, xy);
       continue;
     }
 
     if (record.startsWith("2 ")) {
-      // Rename: `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <newpath>`.
-      // The `-z` original path is a separate NUL record and is dropped below.
+      // Rename: `2 <XY> <sub> <mH> <mI> <mW> <hH> <hI> <X><score> <newpath>`
+      // — 8 fixed metadata tokens. The `-z` original path is a separate NUL
+      // record and is dropped below; the new path is the verbatim remainder.
       const fields = record.slice(2).split(" ");
       const xy = fields[0] ?? "";
-      const path = fields[fields.length - 1];
-      if (path !== undefined) pushChanges(staged, unstaged, path, xy);
+      const path = fields.slice(8).join(" ");
+      if (path !== "") pushChanges(staged, unstaged, path, xy);
       continue;
     }
 
     if (record.startsWith("u ")) {
-      // Unmerged: `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`.
+      // Unmerged: `u <XY> <sub> <m1> <m2> <m3> <mW> <h1> <h2> <h3> <path>`
+      // — 9 fixed metadata tokens; the path is the verbatim remainder.
       const fields = record.slice(2).split(" ");
-      const path = fields[fields.length - 1];
-      if (path !== undefined) staged.push({ path, status: "conflicted" });
+      const path = fields.slice(9).join(" ");
+      if (path !== "") staged.push({ path, status: "conflicted" });
       continue;
     }
 
