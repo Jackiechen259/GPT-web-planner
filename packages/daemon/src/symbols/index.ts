@@ -19,6 +19,7 @@
 import { pathId, type FileRecord, type FileRow, type FileSymbolRow, type ImportRecord, type IndexDb, type SymbolRecord, type SymbolSearchResult } from "../indexer/db.js";
 import { extractSymbolsAndImports } from "./extract.js";
 import { resolveLocalImport } from "./imports.js";
+import { isSupportedLanguage } from "./registry.js";
 import type { IndexedImport, IndexedSymbol } from "./types.js";
 
 /**
@@ -136,7 +137,11 @@ export async function runSymbolPass(options: {
     for (const file of files) {
       seen += 1;
       if (total > 0) onProgress(Math.min(1, seen / total));
-      if (file.language === undefined || file.size > SYMBOL_MAX_BYTES) {
+      // Fast-skip before any chunk read / source reconstruction: languages the
+      // classifier marks outside the 14 supported grammars (markdown, html,
+      // shell, sql, kotlin, …) have no rule table — `isSupportedLanguage` also
+      // covers `undefined` (unknown-language files).
+      if (!isSupportedLanguage(file.language) || file.size > SYMBOL_MAX_BYTES) {
         summary.filesSkipped += 1;
         continue;
       }

@@ -5,7 +5,7 @@
  * grammar-missing) — `extractSymbols` never throws.
  */
 import { describe, expect, it } from "bun:test";
-import { extractSymbols } from "./extract.js";
+import { extractSymbols, extractSymbolsAndImports } from "./extract.js";
 import type { IndexedSymbol, SymbolKind } from "./types.js";
 
 type ExpectedSymbol = {
@@ -438,5 +438,25 @@ describe("extractSymbols — graceful fallback (never throws)", () => {
       expect(result.ok).toBe(false);
       expect(result.symbols).toEqual([]);
     }
+  });
+
+  it("returns ok:false without throwing when the walk overflows the stack (deeply nested JSON)", async () => {
+    // ~400 KB of nested brackets — the JSON parse succeeds, but the tree walk
+    // recursion overflows the call stack (measured: RangeError below 100 KB).
+    const depth = 200_000;
+    const source = "[".repeat(depth) + "]".repeat(depth);
+    const result = await extractSymbols(source, "json");
+    expect(result.ok).toBe(false);
+    expect(result.symbols).toEqual([]);
+    expect(result.error).toBeTypeOf("string");
+  });
+
+  it("extractSymbolsAndImports degrades to ok:false on stack-overflow input (scanner path)", async () => {
+    const depth = 200_000;
+    const source = "[".repeat(depth) + "]".repeat(depth);
+    const result = await extractSymbolsAndImports(source, "json");
+    expect(result.ok).toBe(false);
+    expect(result.symbols).toEqual([]);
+    expect(result.imports).toEqual([]);
   });
 });

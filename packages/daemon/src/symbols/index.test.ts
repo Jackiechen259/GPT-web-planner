@@ -243,4 +243,30 @@ describe("scan → symbols/imports", () => {
       db.close();
     }
   });
+
+  it("a deeply nested file that overflows the tree walk does not abort the full scan", async () => {
+    writeFixture();
+    // ~400 KB of nested brackets: the parse succeeds but the tree walk overflows
+    // the call stack. Under the 1 MiB symbol cap, so the symbol pass reads it
+    // (one chunk, no newlines) and must skip it gracefully instead of crashing
+    // the whole scan after clearIndex() has wiped the index.
+    const depth = 200_000;
+    writeFileSync(join(repoRoot, "deep.json"), "[".repeat(depth) + "]".repeat(depth), "utf8");
+
+    const db = openIndexDb("symbols-repo", dataDir);
+    try {
+      const summary = await scanRepository({ repository: repo(repoRoot), db, log: logger(), onProgress: () => {} });
+
+      // The scan completes; every file is indexed (5 total), no recorded errors.
+      expect(summary.errors).toEqual([]);
+      expect(db.getStats().files).toBe(5);
+
+      // The pathological file contributed no symbols; healthy files still extract.
+      expect(getSymbolsForFile(db, "src/app.ts").map((s) => s.name)).toEqual(["zod", "./helper", "App", "run"]);
+      expect(getSymbolsForFile(db, "deep.json")).toEqual([]);
+      expect(summary.symbolsExtracted).toBeGreaterThan(0);
+    } finally {
+      db.close();
+    }
+  });
 });

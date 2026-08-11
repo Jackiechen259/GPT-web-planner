@@ -70,7 +70,8 @@ function makeSym(
 
 /** First line of a node's text, trimmed + length-capped (best-effort signature). */
 function signatureOf(node: Parser.SyntaxNode, max = 240): string {
-  const firstLine = node.text.split("\n")[0]?.trim() ?? "";
+  // split with a limit of 1 stops at the first separator — no per-line array.
+  const firstLine = node.text.split("\n", 1)[0]?.trim() ?? "";
   return firstLine.length > max ? `${firstLine.slice(0, max)}…` : firstLine;
 }
 
@@ -856,31 +857,40 @@ async function parseSource(
 
 /**
  * Extracts symbols from `source` for `language` (a classifier language name).
- * Never throws — parse/grammar failures return `{ ok: false }`.
+ * Never throws — parse/grammar failures return `{ ok: false }`, and the
+ * tree walk itself is guarded so an adversarial input that overflows the stack
+ * (e.g. hundreds of thousands of nested brackets) degrades to `{ ok: false }`
+ * instead of crashing a full scan mid-pass.
  */
 export async function extractSymbols(source: string, language: string): Promise<SymbolExtraction> {
   const parsed = await parseSource(source, language);
   if (!parsed.ok) return { symbols: [], ok: false, error: parsed.error };
 
-  if (isJsonFamily(language as SourceLanguage)) {
-    const root = parsed.root;
-    const symbols =
-      language === "json"
-        ? extractJson(root)
-        : language === "yaml"
-          ? extractYaml(root)
-          : extractToml(root);
-    return { symbols, ok: true };
-  }
+  try {
+    if (isJsonFamily(language as SourceLanguage)) {
+      const root = parsed.root;
+      const symbols =
+        language === "json"
+          ? extractJson(root)
+          : language === "yaml"
+            ? extractYaml(root)
+            : extractToml(root);
+      return { symbols, ok: true };
+    }
 
-  const symbols = walkWithRules(parsed.root, RULES[language as SourceLanguage]);
-  return { symbols, ok: true };
+    const symbols = walkWithRules(parsed.root, RULES[language as SourceLanguage]);
+    return { symbols, ok: true };
+  } catch (err) {
+    // Includes RangeError from a call-stack overflow on deeply nested input.
+    return { symbols: [], ok: false, error: err instanceof Error ? err.message : String(err) };
+  }
 }
 
 /**
  * Extracts both symbols and imports from a single parse (the indexer uses this
  * so a file is parsed once). `ok` reflects the shared parse; on failure both
- * arrays are empty and the caller must not insert rows.
+ * arrays are empty and the caller must not insert rows. Never throws — a walk
+ * that overflows the call stack (deeply nested input) returns `ok:false`.
  */
 export async function extractSymbolsAndImports(
   source: string,
@@ -889,16 +899,20 @@ export async function extractSymbolsAndImports(
   const parsed = await parseSource(source, language);
   if (!parsed.ok) return { symbols: [], imports: [], ok: false, error: parsed.error };
   const root = parsed.root;
-  if (isJsonFamily(language as SourceLanguage)) {
-    const symbols =
-      language === "json"
-        ? extractJson(root)
-        : language === "yaml"
-          ? extractYaml(root)
-          : extractToml(root);
-    return { symbols, imports: [], ok: true };
+  try {
+    if (isJsonFamily(language as SourceLanguage)) {
+      const symbols =
+        language === "json"
+          ? extractJson(root)
+          : language === "yaml"
+            ? extractYaml(root)
+            : extractToml(root);
+      return { symbols, imports: [], ok: true };
+    }
+    const symbols = walkWithRules(root, RULES[language as SourceLanguage]);
+    const imports = extractImportsFromRoot(root, language as SourceLanguage);
+    return { symbols, imports, ok: true };
+  } catch (err) {
+    return { symbols: [], imports: [], ok: false, error: err instanceof Error ? err.message : String(err) };
   }
-  const symbols = walkWithRules(root, RULES[language as SourceLanguage]);
-  const imports = extractImportsFromRoot(root, language as SourceLanguage);
-  return { symbols, imports, ok: true };
 }

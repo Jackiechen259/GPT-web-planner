@@ -392,6 +392,26 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
     "SELECT chunk_index, content FROM file_chunks WHERE file_id = ? ORDER BY chunk_index",
   );
   const stmtGetFilesPage = prepare("SELECT * FROM files ORDER BY path LIMIT ? OFFSET ?");
+  // getStats / searchFts are hot (status polling, discovery search) — created
+  // once here so they don't accumulate tracked statements per call.
+  const stmtGetStats = prepare(
+    `SELECT
+       (SELECT COUNT(*) FROM files) AS files,
+       (SELECT COUNT(*) FROM symbols) AS symbols,
+       (SELECT COUNT(*) FROM symbol_references) AS symbolReferences,
+       (SELECT COUNT(*) FROM imports) AS imports,
+       (SELECT COUNT(*) FROM dependencies) AS dependencies,
+       (SELECT COUNT(*) FROM file_chunks) AS chunks,
+       (SELECT COALESCE(SUM(size), 0) FROM files) AS totalBytes`,
+  );
+  const stmtSearchFts = prepare(
+    `SELECT f.path AS path, snippet(files_fts, ${FTS_CONTENT_COLUMN}, '<em>', '</em>', '…', 40) AS snippet
+     FROM files_fts
+     JOIN files f ON f.id = files_fts.file_id
+     WHERE files_fts MATCH ?
+     ORDER BY bm25(files_fts)
+     LIMIT ?`,
+  );
 
   // Record the schema version on open so future migrations can detect stale
   // indexes. Only written when absent — a scan also writes it, but an index
@@ -629,16 +649,7 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
     },
 
     getStats(): IndexStats {
-      const row = prepare(
-        `SELECT
-           (SELECT COUNT(*) FROM files) AS files,
-           (SELECT COUNT(*) FROM symbols) AS symbols,
-           (SELECT COUNT(*) FROM symbol_references) AS symbolReferences,
-           (SELECT COUNT(*) FROM imports) AS imports,
-           (SELECT COUNT(*) FROM dependencies) AS dependencies,
-           (SELECT COUNT(*) FROM file_chunks) AS chunks,
-           (SELECT COALESCE(SUM(size), 0) FROM files) AS totalBytes`,
-      ).get() as {
+      const row = stmtGetStats.get() as {
         files: number;
         symbols: number;
         symbolReferences: number;
@@ -660,14 +671,7 @@ export function openIndexDb(repositoryId: string, dataDir: string): IndexDb {
       const match = buildFtsQuery(query);
       if (match === null) return [];
       try {
-        const rows = prepare(
-          `SELECT f.path AS path, snippet(files_fts, ${FTS_CONTENT_COLUMN}, '<em>', '</em>', '…', 40) AS snippet
-           FROM files_fts
-           JOIN files f ON f.id = files_fts.file_id
-           WHERE files_fts MATCH ?
-           ORDER BY bm25(files_fts)
-           LIMIT ?`,
-        ).all(match, Math.max(1, Math.floor(limit))) as { path: string; snippet: string }[];
+        const rows = stmtSearchFts.all(match, Math.max(1, Math.floor(limit))) as { path: string; snippet: string }[];
         return rows;
       } catch {
         // An FTS query that escapes the sanitizer (or an index inconsistency)

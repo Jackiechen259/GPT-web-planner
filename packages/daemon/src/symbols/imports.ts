@@ -185,7 +185,8 @@ export function extractImportsFromRoot(root: Parser.SyntaxNode, language: Source
 
 /**
  * Extracts imports from `source` for a classifier language name. Never throws —
- * unsupported language, missing grammar or a broken parse yield `[]`.
+ * unsupported language, missing grammar, a broken parse, or a tree walk that
+ * overflows the call stack (deeply nested input) all yield `[]`.
  */
 export async function extractImports(source: string, language: string): Promise<IndexedImport[]> {
   if (source.length === 0 || !isSupportedLanguage(language)) return [];
@@ -198,7 +199,12 @@ export async function extractImports(source: string, language: string): Promise<
     return [];
   }
   if (tree === null || tree.rootNode.hasError()) return [];
-  return extractImportsFromRoot(tree.rootNode, language as SourceLanguage);
+  try {
+    return extractImportsFromRoot(tree.rootNode, language as SourceLanguage);
+  } catch {
+    // Includes RangeError from a call-stack overflow on deeply nested input.
+    return [];
+  }
 }
 
 // --- local resolution ----------------------------------------------------------

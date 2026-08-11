@@ -133,6 +133,16 @@ describe("extractImports — graceful fallback", () => {
     expect(await extractImports("", "typescript")).toEqual([]);
     expect(await extractImports(`import { from;`, "typescript")).toEqual([]);
   });
+
+  it("returns [] without throwing on deeply nested source (walk guard)", async () => {
+    // ~800 KB of nested JS array literals. The import walk is light and survives
+    // far more depth than the symbol walk, but the never-throw contract must
+    // hold regardless — `extractImports` guards the walk and returns [].
+    const depth = 400_000;
+    const source = "[".repeat(depth) + "]".repeat(depth) + "\n";
+    const imports = await extractImports(source, "javascript");
+    expect(imports).toEqual([]);
+  });
 });
 
 describe("resolveLocalImport", () => {
