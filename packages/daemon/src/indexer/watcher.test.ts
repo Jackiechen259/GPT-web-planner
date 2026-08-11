@@ -101,7 +101,10 @@ describe("watcher", () => {
     try {
       mkdirSync(join(repoRoot, "src"), { recursive: true });
       writeFileSync(join(repoRoot, "src", "a.ts"), "export const created = 1;\n", "utf8");
-      await watcher.flush();
+      // flush()'s quiet window (80 ms) can elapse before chokidar's poll (40 ms
+      // interval, delayed under load) enqueues the event — wait for the
+      // observable index state instead of assuming the event landed.
+      await waitFor(() => db.getFileByPath("src/a.ts") !== null);
 
       const got = db.getFileByPath("src/a.ts");
       expect(got).not.toBeNull();
@@ -117,13 +120,13 @@ describe("watcher", () => {
     try {
       mkdirSync(join(repoRoot, "src"), { recursive: true });
       writeFileSync(join(repoRoot, "src", "a.ts"), "export const v = 1; // first version\n", "utf8");
-      await watcher.flush();
+      await waitFor(() => db.getFileByPath("src/a.ts") !== null);
       const before = db.getFileByPath("src/a.ts");
       expect(before?.contentHash).toBeTypeOf("string");
       expect(db.searchFts("first", 10)[0]?.path).toBe("src/a.ts");
 
       writeFileSync(join(repoRoot, "src", "a.ts"), "export const v = 2; // second version\n", "utf8");
-      await watcher.flush();
+      await waitFor(() => db.getFileByPath("src/a.ts")?.contentHash !== before?.contentHash);
 
       const after = db.getFileByPath("src/a.ts");
       expect(after?.contentHash).not.toBe(before?.contentHash);
@@ -139,13 +142,10 @@ describe("watcher", () => {
     try {
       mkdirSync(join(repoRoot, "src"), { recursive: true });
       writeFileSync(join(repoRoot, "src", "a.ts"), "export const gone = 1;\n", "utf8");
-      await watcher.flush();
-      expect(db.getFileByPath("src/a.ts")).not.toBeNull();
+      await waitFor(() => db.getFileByPath("src/a.ts") !== null);
 
       rmSync(join(repoRoot, "src", "a.ts"));
-      await watcher.flush();
-
-      expect(db.getFileByPath("src/a.ts")).toBeNull();
+      await waitFor(() => db.getFileByPath("src/a.ts") === null);
       expect(db.getStats().files).toBe(0);
       expect(db.searchFts("gone", 10)).toEqual([]);
     } finally {
@@ -158,11 +158,12 @@ describe("watcher", () => {
     try {
       mkdirSync(join(repoRoot, "src"), { recursive: true });
       writeFileSync(join(repoRoot, "src", "old.ts"), "export const renamed = 1;\n", "utf8");
-      await watcher.flush();
-      expect(db.getFileByPath("src/old.ts")).not.toBeNull();
+      await waitFor(() => db.getFileByPath("src/old.ts") !== null);
 
       renameSync(join(repoRoot, "src", "old.ts"), join(repoRoot, "src", "new.ts"));
-      await watcher.flush();
+      await waitFor(
+        () => db.getFileByPath("src/new.ts") !== null && db.getFileByPath("src/old.ts") === null,
+      );
 
       expect(db.getFileByPath("src/old.ts")).toBeNull();
       expect(db.getFileByPath("src/new.ts")).not.toBeNull();
@@ -191,12 +192,10 @@ describe("watcher", () => {
       mkdirSync(join(repoRoot, "lib", "sub"), { recursive: true });
       writeFileSync(join(repoRoot, "lib", "sub", "a.ts"), "alpha\n", "utf8");
       writeFileSync(join(repoRoot, "lib", "b.ts"), "beta\n", "utf8");
-      await watcher.flush();
-      expect(db.getStats().files).toBe(2);
+      await waitFor(() => db.getStats().files === 2);
 
       rmSync(join(repoRoot, "lib"), { recursive: true, force: true });
-      await watcher.flush();
-
+      await waitFor(() => db.getStats().files === 0);
       expect(db.getFileByPath("lib/sub/a.ts")).toBeNull();
       expect(db.getFileByPath("lib/b.ts")).toBeNull();
       expect(db.getStats().files).toBe(0);
@@ -209,8 +208,7 @@ describe("watcher", () => {
     await startWatcher();
     mkdirSync(join(repoRoot, "src"), { recursive: true });
     writeFileSync(join(repoRoot, "src", "a.ts"), "content\n", "utf8");
-    await watcher.flush();
-    expect(db.getFileByPath("src/a.ts")).not.toBeNull();
+    await waitFor(() => db.getFileByPath("src/a.ts") !== null);
 
     await watcher.stop();
     expect(watcher.pendingCount).toBe(0);
@@ -230,7 +228,7 @@ describe("watcher", () => {
       expect(watcher.pendingCount).toBeGreaterThanOrEqual(0);
       await watcher.flush();
       expect(watcher.pendingCount).toBe(0);
-      expect(db.getFileByPath("src/a.ts")).not.toBeNull();
+      await waitFor(() => db.getFileByPath("src/a.ts") !== null);
     } finally {
       await watcher.stop();
     }
@@ -251,8 +249,11 @@ describe("watcher", () => {
     await watcher.start();
     try {
       writeFileSync(join(repoRoot, "nested", "a.ts"), "const a = 1;\n", "utf8");
-      await watcher.flush();
-      expect(db.getFileByPath("nested/a.ts")).not.toBeNull();
+      // Under full-suite load the chokidar poll tick can lag past `flush()`'s
+      // quiet window (80 ms debounce vs a 40 ms poll that may be queued behind
+      // WASM grammar loads), so wait for the file to land instead of assuming
+      // the event was enqueued before `flush()` returned.
+      await waitFor(() => db.getFileByPath("nested/a.ts") !== null);
 
       // A nested `.gitignore` now ignores `*.gen.js`. The matcher reload happens
       // synchronously when the `.gitignore` change is enqueued, so once it is
