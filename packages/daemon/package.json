@@ -1,0 +1,23 @@
+{
+  "name": "@repobridge/daemon",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "RepoBridge daemon — the independent TypeScript process hosting the local MCP server, indexing, and repository access for ChatGPT Web.",
+  "scripts": {
+    "dev": "bun --watch src/index.ts",
+    "start": "bun src/index.ts",
+    "build": "bun build ./src/index.ts --compile --minify --sourcemap --outfile repobridge-daemon",
+    "test": "bun test",
+    "typecheck": "tsc --noEmit",
+    "lint": "eslint ."
+  },
+  "dependencies": {
+    "@repobridge/shared": "workspace:*",
+    "zod": "^4.4.3"
+  },
+  "devDependencies": {
+    "@types/bun": "^1.3.14",
+    "typescript": "^5.9.3"
+  }
+}

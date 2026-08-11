@@ -1,0 +1,86 @@
+import { describe, expect, it } from "bun:test";
+import { homedir } from "node:os";
+import { join } from "node:path";
+import { DEFAULT_MCP_PORT, MCP_HOST } from "@repobridge/shared";
+import { ConfigError, LOG_LEVELS, loadConfig } from "./index.js";
+
+const EMPTY_ENV = {};
+
+describe("config defaults", () => {
+  it("matches the shared endpoint constants", () => {
+    const config = loadConfig([], { env: EMPTY_ENV });
+    expect(config.host).toBe(MCP_HOST);
+    expect(config.port).toBe(DEFAULT_MCP_PORT);
+  });
+
+  it("defaults log level to info and data dir to <homedir>/.repobridge", () => {
+    const config = loadConfig([], { env: EMPTY_ENV });
+    expect(config.logLevel).toBe("info");
+    expect(config.appDataDir).toBe(join(homedir(), ".repobridge"));
+  });
+
+  it("returns a frozen config object", () => {
+    const config = loadConfig([], { env: EMPTY_ENV });
+    expect(Object.isFrozen(config)).toBe(true);
+  });
+});
+
+describe("config precedence", () => {
+  it("lets environment variables override defaults", () => {
+    const config = loadConfig([], {
+      env: {
+        REPOBRIDGE_PORT: "55555",
+        REPOBRIDGE_HOST: "10.0.0.5",
+        REPOBRIDGE_LOG_LEVEL: "debug",
+        REPOBRIDGE_DATA_DIR: "/tmp/rb-data",
+      },
+    });
+    expect(config.port).toBe(55555);
+    expect(config.host).toBe("10.0.0.5");
+    expect(config.logLevel).toBe("debug");
+    expect(config.appDataDir).toBe("/tmp/rb-data");
+  });
+
+  it("lets CLI flags override environment variables", () => {
+    const config = loadConfig(["--port", "4444"], { env: { REPOBRIDGE_PORT: "55555" } });
+    expect(config.port).toBe(4444);
+  });
+
+  it("accepts the --flag=value form", () => {
+    const config = loadConfig(["--port=3333", "--log-level=trace"], { env: EMPTY_ENV });
+    expect(config.port).toBe(3333);
+    expect(config.logLevel).toBe("trace");
+  });
+
+  it("ignores unknown flags for forward compatibility", () => {
+    const config = loadConfig(["--unknown-flag", "value"], { env: EMPTY_ENV });
+    expect(config.port).toBe(DEFAULT_MCP_PORT);
+  });
+});
+
+describe("config validation", () => {
+  it("rejects ports outside 1..65535", () => {
+    expect(() => loadConfig(["--port", "0"], { env: EMPTY_ENV })).toThrow(ConfigError);
+    expect(() => loadConfig(["--port", "65536"], { env: EMPTY_ENV })).toThrow(ConfigError);
+    expect(() => loadConfig(["--port", "-1"], { env: EMPTY_ENV })).toThrow(ConfigError);
+  });
+
+  it("rejects non-numeric ports", () => {
+    expect(() => loadConfig(["--port", "abc"], { env: EMPTY_ENV })).toThrow(ConfigError);
+  });
+
+  it("rejects unknown log levels", () => {
+    expect(() => loadConfig(["--log-level", "verbose"], { env: EMPTY_ENV })).toThrow(ConfigError);
+  });
+
+  it("accepts every documented log level", () => {
+    for (const level of LOG_LEVELS) {
+      const config = loadConfig([`--log-level=${level}`], { env: EMPTY_ENV });
+      expect(config.logLevel).toBe(level);
+    }
+  });
+
+  it("rejects a flag with a missing value", () => {
+    expect(() => loadConfig(["--port"], { env: EMPTY_ENV })).toThrow(ConfigError);
+  });
+});

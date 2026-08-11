@@ -7,6 +7,10 @@ build/
 target/
 *.tsbuildinfo
 
+# Compiled daemon standalone executable + sourcemap (build artifacts, see packages/daemon)
+repobridge-daemon*
+packages/daemon/index.js.map
+
 # Coverage
 coverage/
 
