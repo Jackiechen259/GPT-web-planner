@@ -1,6 +1,5 @@
 /**
- * Repository registry — placeholder.
- * Registration, canonicalisation, and per-repository MCP enablement arrive in a
- * later task (plan §6, §7). The {@link Repository} shape is in @repobridge/shared.
+ * Repository registry (plan §6) — the persisted list of registered
+ * repositories and their per-repository MCP access state.
  */
-export type RepositoryRegistry = object;
+export * from "./registry.js";
