@@ -87,11 +87,18 @@ const internalError = (): Response =>
  * Constant-time string comparison via `timingSafeEqual`. Length is compared
  * first (an unequal length can never match); the payload bytes are compared in
  * constant time so an attacker cannot learn the secret byte-by-byte.
+ *
+ * The UTF-16 code-unit count (`a.length`) is only a first-pass filter: two
+ * strings with the same char count can differ in UTF-8 byte count when
+ * multi-byte code points are involved, and `timingSafeEqual` throws
+ * (RangeError → 500) on unequal buffer lengths. The byte-length check keeps
+ * that case a plain 401 instead of an unhandled error.
  */
 function constantTimeEqual(a: string, b: string): boolean {
   if (a.length !== b.length) return false;
   const aBuf = Buffer.from(a);
   const bBuf = Buffer.from(b);
+  if (aBuf.length !== bBuf.length) return false;
   return timingSafeEqual(aBuf, bBuf);
 }
 
@@ -252,10 +259,21 @@ export function registerManagementRoutes(options: RegisterManagementRoutesOption
           });
           return Response.json(repo, { status: 201 });
         } catch (err) {
+          if (
+            typeof err === "object" &&
+            err !== null &&
+            (err as { code?: unknown }).code === "REPOSITORY_ROOT_NOT_FOUND"
+          ) {
+            // The root path does not exist or is not accessible — a client
+            // input problem, surfaced as a 400 with a safe message.
+            return badRequest("invalid_root", "the repository root does not exist or is not accessible");
+          }
           const mapped = mapKnownError(err);
           if (mapped !== null) return mapped;
-          // A missing or inaccessible root path surfaces as a 400 with a safe message.
-          return badRequest("invalid_root", "the repository root does not exist or is not accessible");
+          // Any other failure (e.g. a persistence error writing the registry)
+          // is a genuine internal error — rethrow so the route wrapper logs it
+          // and returns 500 instead of mislabelling it as a root-path problem.
+          throw err;
         }
       }),
     },
@@ -360,6 +378,15 @@ export function registerManagementRoutes(options: RegisterManagementRoutesOption
         }
         const offset = url.searchParams.get("offset");
         const limit = url.searchParams.get("limit");
+        // Reject non-numeric pagination up front: Number("abc") is NaN, and an
+        // NaN offset/limit would poison the audit query (NaN is not a valid
+        // SQLite binding) into a 500.
+        if (offset !== null && !Number.isFinite(Number(offset))) {
+          return badRequest("invalid_input", "offset must be a number");
+        }
+        if (limit !== null && !Number.isFinite(Number(limit))) {
+          return badRequest("invalid_input", "limit must be a number");
+        }
         const page = audit.list({
           tool: url.searchParams.get("tool") ?? undefined,
           repository: url.searchParams.get("repository") ?? undefined,

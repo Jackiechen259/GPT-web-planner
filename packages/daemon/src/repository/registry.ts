@@ -200,7 +200,7 @@ export function createRepositoryRegistry(dataDir: string, logger: Logger): Repos
 
     add({ name, rootPath }: AddRepositoryInput): Repository {
       if (typeof rootPath !== "string" || rootPath.trim() === "") {
-        throw new RepositoryError("DAEMON_INTERNAL_ERROR", "a repository root path is required");
+        throw new RepositoryError("REPOSITORY_ROOT_NOT_FOUND", "a repository root path is required");
       }
       const absolute = resolve(rootPath);
       let canonical: string;
@@ -208,7 +208,7 @@ export function createRepositoryRegistry(dataDir: string, logger: Logger): Repos
         canonical = realpathSync(absolute);
       } catch {
         throw new RepositoryError(
-          "DAEMON_INTERNAL_ERROR",
+          "REPOSITORY_ROOT_NOT_FOUND",
           `repository root does not exist or is not accessible: ${absolute}`,
         );
       }

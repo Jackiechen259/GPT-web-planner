@@ -48,6 +48,7 @@ export interface AuditEvent {
 /** Error codes returned by the daemon (§58). */
 export type DaemonErrorCode =
   | "REPOSITORY_NOT_FOUND"
+  | "REPOSITORY_ROOT_NOT_FOUND"
   | "REPOSITORY_DISABLED"
   | "PATH_OUTSIDE_REPOSITORY"
   | "SENSITIVE_FILE_DENIED"

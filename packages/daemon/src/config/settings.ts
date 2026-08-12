@@ -248,17 +248,28 @@ function validateEnum<T extends string>(
 
 /**
  * Normalises a raw partial into validated field values. Unknown keys are
- * rejected (a control plane should not silently ignore a typo). Validation is
- * relative to the CURRENT settings for soft/hard cross-field bounds, since a
- * partial may touch one side of a pair only.
+ * rejected (a control plane should not silently ignore a typo) unless the
+ * caller opts into {@link UnknownKeyPolicy.Ignore} — load uses "ignore" so a
+ * file written by a NEWER daemon (with extra keys) degrades gracefully instead
+ * of resetting the whole file to defaults. Validation is relative to the
+ * CURRENT settings for soft/hard cross-field bounds, since a partial may touch
+ * one side of a pair only.
  */
+enum UnknownKeyPolicy {
+  /** Throw {@link SettingsError} on the first unknown key (PUT updates). */
+  Reject,
+  /** Skip unknown keys, keeping them out of the result (file load). */
+  Ignore,
+}
+
 function normalizePartial(
   current: DaemonSettings,
   partial: Record<string, unknown>,
+  unknownKeyPolicy: UnknownKeyPolicy = UnknownKeyPolicy.Reject,
 ): Partial<DaemonSettings> {
   const known = new Set(Object.keys(DEFAULT_SETTINGS));
   for (const key of Object.keys(partial)) {
-    if (!known.has(key)) {
+    if (!known.has(key) && unknownKeyPolicy === UnknownKeyPolicy.Reject) {
       throw new SettingsError(`unknown setting: ${key}`);
     }
   }
@@ -383,9 +394,26 @@ function loadSettings(filePath: string, logger: Logger): DaemonSettings {
     if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
       throw new Error("settings.json must be a JSON object");
     }
-    // normalizePartial validates every key in a full file and returns the full
-    // set of validated fields, so the value is a complete DaemonSettings.
-    return normalizePartial(DEFAULT_SETTINGS, parsed as Record<string, unknown>) as DaemonSettings;
+    const record = parsed as Record<string, unknown>;
+    // Forward compatibility: a file written by a newer daemon may carry keys
+    // this version does not know. Warn and ignore them — rejecting the whole
+    // file (full reset to defaults) would silently throw away the user's
+    // configuration. Hand-edited or older files are handled below by merging
+    // missing keys back to their defaults.
+    const unknownKeys = Object.keys(record).filter((key) => !(key in DEFAULT_SETTINGS));
+    if (unknownKeys.length > 0) {
+      logger.warn("settings file has keys this version does not know; ignoring them", {
+        path: filePath,
+        keys: unknownKeys,
+      });
+    }
+    // Merge validated overrides onto the defaults so a file missing any key
+    // still yields a COMPLETE DaemonSettings (auditRetentionDays, the pattern
+    // arrays, policy enums, ... all fall back to their defaults).
+    return {
+      ...DEFAULT_SETTINGS,
+      ...normalizePartial(DEFAULT_SETTINGS, record, UnknownKeyPolicy.Ignore),
+    } as DaemonSettings;
   } catch (err) {
     logger.warn("settings file unreadable; using defaults", {
       path: filePath,
@@ -411,6 +439,16 @@ function writeAtomic(filePath: string, settings: DaemonSettings): void {
   }
 }
 
+/** Returns a deep-enough copy: pattern arrays are cloned so callers cannot
+ *  mutate the store (or the frozen defaults) by mutating a returned array. */
+function cloneSettings(s: DaemonSettings): DaemonSettings {
+  return {
+    ...s,
+    customIgnorePatterns: [...s.customIgnorePatterns],
+    extraSensitivePatterns: [...s.extraSensitivePatterns],
+  };
+}
+
 /**
  * Creates the settings store for `dataDir`, loading any existing settings
  * synchronously. `update` validates and persists; corrupt/missing files degrade
@@ -426,7 +464,7 @@ export function createSettingsStore(options: {
 
   return {
     get(): DaemonSettings {
-      return { ...settings };
+      return cloneSettings(settings);
     },
 
     update(partial: Partial<DaemonSettings>): DaemonSettings {
@@ -436,7 +474,7 @@ export function createSettingsStore(options: {
       const next: DaemonSettings = Object.assign({}, settings, normalized) as DaemonSettings;
       writeAtomic(filePath, next);
       settings = next;
-      return { ...next };
+      return cloneSettings(next);
     },
 
     path: filePath,

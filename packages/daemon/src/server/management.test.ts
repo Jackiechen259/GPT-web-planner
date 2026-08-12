@@ -9,7 +9,7 @@
  * never-indexed repository.
  */
 import { afterAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
@@ -37,7 +37,18 @@ import { registerManagementRoutes } from "./management.js";
 
 const tmpDirs: string[] = [];
 afterAll(() => {
-  for (const dir of tmpDirs) rmSync(dir, { recursive: true, force: true });
+  for (const dir of tmpDirs) {
+    // Windows may still hold the audit sqlite / index db files briefly after
+    // the last server stops; retry before giving up.
+    for (let attempt = 0; attempt < 5; attempt += 1) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+        break;
+      } catch {
+        Bun.sleepSync(50);
+      }
+    }
+  }
 });
 
 const silentLogger = createLogger({ level: "error", console: false });
@@ -183,6 +194,15 @@ async function api(
   return fetch(`${base}${path}`, { ...init, headers });
 }
 
+/** Polls `fn` until it returns true (e.g. a background index scan finishing). */
+async function waitFor(fn: () => Promise<boolean>, timeoutMs = 8000): Promise<void> {
+  const start = Date.now();
+  while (!(await fn())) {
+    if (Date.now() - start > timeoutMs) throw new Error("timed out waiting for condition");
+    await new Promise((resolve) => setTimeout(resolve, 25));
+  }
+}
+
 /** Every management route, as method + representative path, for the 401 matrix. */
 const ALL_ROUTES: readonly { method: string; path: string; body?: unknown }[] = [
   { method: "GET", path: "/api/status" },
@@ -240,6 +260,20 @@ describe("management API — authentication (fail-closed, constant-time)", () =>
     const res = await api(h.url, "/api/status");
     const text = await res.text();
     expect(text).not.toContain(TEST_SECRET);
+    await h.stop();
+  });
+
+  it("rejects a Bearer token with equal char count but different byte count (401, not 500)", async () => {
+    const h = startMgmtServer();
+    // Same UTF-16 code-unit count as the secret, but accented Latin-1 chars
+    // ("é" = 1 code unit, 2 UTF-8 bytes) make the buffers differ in byte length
+    // — timingSafeEqual would throw a RangeError (→ 500) unless the compare
+    // guards on byte length. Latin-1 chars are also legal in HTTP header values.
+    const sameCharCount = "é".repeat(TEST_SECRET.length - 1) + "x";
+    expect(sameCharCount.length).toBe(TEST_SECRET.length);
+    expect(Buffer.byteLength(sameCharCount)).not.toBe(Buffer.byteLength(TEST_SECRET));
+    const res = await api(h.url, "/api/status", {}, sameCharCount);
+    expect(res.status).toBe(401);
     await h.stop();
   });
 });
@@ -381,6 +415,57 @@ describe("management API — indexing", () => {
     expect(res.status).toBe(404);
     await h.stop();
   });
+
+  it("POST /api/repositories/:id/index returns 202 and indexes the repository", async () => {
+    const h = startMgmtServer({ index: true });
+    const rootDir = mkdtempSync(join(h.dataDir, "repo-root-"));
+    tmpDirs.push(rootDir);
+    writeFileSync(join(rootDir, "a.ts"), "export function a() { return 1; }\n", "utf8");
+    const addRes = await api(h.url, "/api/repositories", {
+      method: "POST",
+      body: JSON.stringify({ rootPath: rootDir }),
+    });
+    const id = ((await addRes.json()) as { id: string }).id;
+
+    const res = await api(h.url, `/api/repositories/${id}/index`, { method: "POST" });
+    expect(res.status).toBe(202);
+    expect(((await res.json()) as { status: string }).status).toBe("indexing");
+
+    // Let the background scan finish so the watcher/db are torn down cleanly
+    // during h.stop() (no orphaned file handles on Windows).
+    await waitFor(async () => {
+      const status = await api(h.url, `/api/repositories/${id}/index-status`);
+      return ((await status.json()) as { indexStatus: string }).indexStatus === "ready";
+    });
+    await h.stop();
+  });
+
+  it("returns 404 for POST index of an unknown repository", async () => {
+    const h = startMgmtServer({ index: true });
+    const res = await api(h.url, "/api/repositories/nope/index", { method: "POST" });
+    expect(res.status).toBe(404);
+    await h.stop();
+  });
+
+  it("returns 409 when the repository is already indexing", async () => {
+    const h = startMgmtServer({ index: true });
+    const rootDir = mkdtempSync(join(h.dataDir, "repo-root-"));
+    tmpDirs.push(rootDir);
+    const addRes = await api(h.url, "/api/repositories", {
+      method: "POST",
+      body: JSON.stringify({ rootPath: rootDir }),
+    });
+    const id = ((await addRes.json()) as { id: string }).id;
+    // Simulate an in-flight index deterministically: a real scan can finish
+    // before the second request lands, which would skip the 409 branch.
+    h.registry.setIndexStatus(id, "indexing");
+
+    const res = await api(h.url, `/api/repositories/${id}/index`, { method: "POST" });
+    expect(res.status).toBe(409);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("already_indexing");
+    await h.stop();
+  });
 });
 
 describe("management API — activity", () => {
@@ -442,6 +527,33 @@ describe("management API — activity", () => {
     expect(del.status).toBe(204);
     const after = await api(h.url, "/api/activity");
     expect(((await after.json()) as { total: number }).total).toBe(0);
+    await h.stop();
+  });
+
+  it("clears only events older than the olderThan cutoff", async () => {
+    const h = startMgmtServer();
+    seedActivity(h.audit); // read_file at now-5000ms, search_code at now-1000ms
+    const del = await api(h.url, "/api/activity", {
+      method: "DELETE",
+      body: JSON.stringify({ olderThan: Date.now() - 3000 }),
+    });
+    expect(del.status).toBe(204);
+    const after = await api(h.url, "/api/activity");
+    const body = (await after.json()) as { events: { tool: string }[]; total: number };
+    expect(body.total).toBe(1);
+    expect(body.events.map((e) => e.tool)).toEqual(["search_code"]);
+    await h.stop();
+  });
+
+  it("rejects a non-numeric offset or limit with 400 instead of 500", async () => {
+    const h = startMgmtServer();
+    const badOffset = await api(h.url, "/api/activity?offset=abc");
+    expect(badOffset.status).toBe(400);
+    expect(((await badOffset.json()) as { error: string }).error).toBe("invalid_input");
+    const badLimit = await api(h.url, "/api/activity?limit=nope");
+    expect(badLimit.status).toBe(400);
+    const ok = await api(h.url, "/api/activity?offset=0&limit=5");
+    expect(ok.status).toBe(200);
     await h.stop();
   });
 });
