@@ -9,13 +9,20 @@ use crate::tunnel::config::{CredentialState, TunnelConfig};
 use crate::tunnel::discovery::{DiscoveryResult, SETUP_INSTRUCTIONS_URL};
 use crate::tunnel::manager::{DoctorReport, InitReport, TunnelManager, TunnelStatus};
 use std::sync::Arc;
+use tauri::async_runtime::spawn_blocking;
 use tauri::{AppHandle, State};
 
+/// Discovers the tunnel client (plan §40). Runs on a blocking task because
+/// each candidate is validated with a bounded subprocess run (up to ~10s of
+/// PATH probing) — on the main thread it would freeze the UI.
 #[tauri::command]
-pub fn discover_tunnel_client(
+pub async fn discover_tunnel_client(
     state: State<'_, Arc<TunnelManager>>,
 ) -> Result<DiscoveryResult, String> {
-    state.discover()
+    let manager = state.inner().clone();
+    spawn_blocking(move || manager.discover())
+        .await
+        .map_err(|err| format!("tunnel discovery task panicked: {err}"))?
 }
 
 #[tauri::command]
@@ -58,21 +65,31 @@ pub fn clear_tunnel_credential(state: State<'_, Arc<TunnelManager>>) -> Result<(
 }
 
 /// Host-side prerequisite check (plan §42 "init"): client found + config valid
-/// + credential present.
+/// + credential present. Runs on a blocking task (init re-runs discovery).
 #[tauri::command]
-pub fn tunnel_init(state: State<'_, Arc<TunnelManager>>) -> Result<InitReport, String> {
-    state.init()
+pub async fn tunnel_init(state: State<'_, Arc<TunnelManager>>) -> Result<InitReport, String> {
+    let manager = state.inner().clone();
+    spawn_blocking(move || manager.init())
+        .await
+        .map_err(|err| format!("tunnel init task panicked: {err}"))?
 }
 
-/// Runs the client's `doctor` self-check with a bounded timeout.
+/// Runs the client's `doctor` self-check with a bounded timeout (30s). Runs on
+/// a blocking task so the UI never freezes for the duration of the check.
 #[tauri::command]
-pub fn run_doctor(state: State<'_, Arc<TunnelManager>>) -> Result<DoctorReport, String> {
-    state.doctor()
+pub async fn run_doctor(state: State<'_, Arc<TunnelManager>>) -> Result<DoctorReport, String> {
+    let manager = state.inner().clone();
+    spawn_blocking(move || manager.doctor())
+        .await
+        .map_err(|err| format!("tunnel doctor task panicked: {err}"))?
 }
 
 #[tauri::command]
-pub fn tunnel_start(state: State<'_, Arc<TunnelManager>>) -> Result<TunnelStatus, String> {
-    state.start()
+pub async fn tunnel_start(state: State<'_, Arc<TunnelManager>>) -> Result<TunnelStatus, String> {
+    let manager = state.inner().clone();
+    spawn_blocking(move || manager.start())
+        .await
+        .map_err(|err| format!("tunnel start task panicked: {err}"))?
 }
 
 #[tauri::command]
@@ -81,8 +98,11 @@ pub fn tunnel_stop(state: State<'_, Arc<TunnelManager>>) -> Result<TunnelStatus,
 }
 
 #[tauri::command]
-pub fn tunnel_restart(state: State<'_, Arc<TunnelManager>>) -> Result<TunnelStatus, String> {
-    state.restart()
+pub async fn tunnel_restart(state: State<'_, Arc<TunnelManager>>) -> Result<TunnelStatus, String> {
+    let manager = state.inner().clone();
+    spawn_blocking(move || manager.restart())
+        .await
+        .map_err(|err| format!("tunnel restart task panicked: {err}"))?
 }
 
 #[tauri::command]

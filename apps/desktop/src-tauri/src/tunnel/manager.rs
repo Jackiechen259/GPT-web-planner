@@ -312,7 +312,10 @@ impl TunnelManager {
         *child_slot = Some(child);
         drop(child_slot);
 
-        self.spawn_output_readers(stdout, stderr);
+        // Initialise the run flags BEFORE the reader threads start so a
+        // "connected" marker read during startup is honoured rather than
+        // silently overwritten by this assignment (which would leave the
+        // tunnel "running but not connected" forever).
         {
             let mut flags = self.inner.flags.lock().unwrap_or_else(|e| e.into_inner());
             *flags = RunFlags {
@@ -321,6 +324,7 @@ impl TunnelManager {
                 error: None,
             };
         }
+        self.spawn_output_readers(stdout, stderr);
         self.push_log_line(&format!("tunnel client started (pid {pid})"));
         self.push_log_line(&format!(
             "tunnel {} profile {} -> {}",
@@ -466,7 +470,13 @@ impl TunnelInner {
         let lower = line.to_ascii_lowercase();
         if CONNECTED_MARKERS.iter().any(|m| lower.contains(m)) {
             let mut flags = self.flags.lock().unwrap_or_else(|e| e.into_inner());
-            flags.connected = true;
+            // Only honour the connected marker while a tunnel is actually
+            // running. Doctor output and stale buffered lines read from a dying
+            // child can contain "connected"/"ready" and must not flip
+            // `connected` on a stopped tunnel.
+            if flags.running {
+                flags.connected = true;
+            }
         }
         let mut tail = self.log_tail.lock().unwrap_or_else(|e| e.into_inner());
         for part in line.lines() {
@@ -853,6 +863,62 @@ mod tests {
             .as_deref()
             .unwrap_or_default()
             .contains("unexpectedly"));
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn connected_marker_emitted_at_startup_is_preserved() {
+        let root = temp_dir("startup-marker");
+        let client_dir = root.join("client");
+        fs::create_dir_all(&client_dir).unwrap();
+        let manager = fake_manager(&root, &client_dir, "sk-test-key");
+
+        let status = manager.start().expect("start");
+        assert!(status.running);
+
+        // The fake client prints the marker as its FIRST output line, i.e.
+        // effectively at startup. The reader threads must not lose it to the
+        // start() flags assignment.
+        wait_until("connected marker", || manager.status().connected);
+
+        // Once set, `connected` must stay true (never overwritten back to false).
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            let status = manager.status();
+            assert!(status.running, "tunnel must stay running");
+            assert!(status.connected, "connected must stay true once set");
+            thread::sleep(Duration::from_millis(20));
+        }
+
+        manager.stop().expect("stop");
+        fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn connected_marker_is_ignored_while_stopped() {
+        let root = temp_dir("marker-while-stopped");
+        let client_dir = root.join("client");
+        fs::create_dir_all(&client_dir).unwrap();
+        let manager = fake_manager(&root, &client_dir, "sk-test-key");
+
+        // No tunnel running: doctor-like output or stale lines containing the
+        // marker must not flip `connected`.
+        manager.push_log_line("Secure MCP Tunnel connected");
+        manager.push_log_line("tunnel ready");
+        manager.push_log_line("session ready");
+        let status = manager.status();
+        assert!(!status.running);
+        assert!(!status.connected, "markers must be ignored while stopped");
+
+        // Same after a start/stop cycle: a stale buffered marker arriving after
+        // stop() must not re-flip `connected`.
+        manager.start().expect("start");
+        wait_until("connected marker", || manager.status().connected);
+        manager.stop().expect("stop");
+        manager.push_log_line("Secure MCP Tunnel connected");
+        let status = manager.status();
+        assert!(!status.running);
+        assert!(!status.connected, "stale marker must not set connected");
         fs::remove_dir_all(&root).ok();
     }
 }
