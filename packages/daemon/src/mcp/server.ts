@@ -34,6 +34,7 @@ import type {
   RequestId,
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
+import type { AuditEvent } from "@repobridge/shared";
 import type { AuditRecorder } from "../audit/recorder.js";
 import type { DaemonConfig } from "../config/index.js";
 import type { Logger } from "../logging/index.js";
@@ -79,10 +80,25 @@ When analysing a repository:
 13. For implementation or refactoring plans, gather sufficient repository
     evidence before writing the plan.`;
 
+/**
+ * Audit-enrichment hook handed to tool handlers (plan §33). A handler records
+ * its rich event (repository, files, bytes, denied reason) through
+ * {@link McpToolAuditScope.record}; the framework replaces its baseline
+ * entry with it and fills `timestamp` + `durationMs`. Recording is a no-op for
+ * requests whose pending entry has already been resolved.
+ */
+export interface McpToolAuditScope {
+  record(event: Omit<AuditEvent, "timestamp" | "durationMs">): void;
+}
+
 /** Extra context passed to a tool handler. */
 export interface McpToolCallContext {
   sessionId?: string;
   signal?: AbortSignal;
+  /** The JSON-RPC request id of the current tools/call (for audit correlation). */
+  requestId?: RequestId;
+  /** Audit-enrichment hook (see {@link McpToolAuditScope}). */
+  auditScope?: McpToolAuditScope;
 }
 
 /** Signature every RepoBridge tool handler implements. */
@@ -143,6 +159,11 @@ export interface McpServerDeps {
 
 export interface StartMcpServerDeps extends McpServerDeps {
   config: DaemonConfig;
+  /**
+   * Called with the controller before the HTTP listener starts, so the tools
+   * task can register its 13 tools (see `mcp/tools.ts` `registerAllTools`).
+   */
+  registerTools?: (controller: McpServerController) => void;
 }
 
 /** Handle to a running MCP daemon: base URL + graceful stop. */
@@ -173,8 +194,15 @@ export function createMcpServer(deps: McpServerDeps): McpServerController {
   const tools = new Map<string, McpToolDefinition>();
   const sessions = new Map<string, McpSession>();
 
-  /** Force-initializes the SDK's tools handlers + pins listChanged to false. */
-  const buildSessionServer = (): McpServer => {
+  /**
+   * Force-initializes the SDK's tools handlers + pins listChanged to false.
+   * `pendingCalls` is the per-session request-id registry the audit wrapper
+   * reads: a tool handler enriches its own entry through the {@link McpToolAuditScope}
+   * built here (keyed on the SDK-provided `extra.requestId`).
+   */
+  const buildSessionServer = (
+    pendingCalls: Map<RequestId, PendingCall>,
+  ): McpServer => {
     const server = new McpServer(
       { name: MCP_SERVER_NAME, version: VERSION },
       {
@@ -192,7 +220,20 @@ export function createMcpServer(deps: McpServerDeps): McpServerController {
           annotations: { readOnlyHint: true, openWorldHint: false },
         },
         async (args, extra) => {
-          const result = await tool.handler(args as Record<string, unknown>, extra);
+          const auditScope: McpToolAuditScope = {
+            record(event: Omit<AuditEvent, "timestamp" | "durationMs">): void {
+              const pending = pendingCalls.get(extra.requestId as RequestId);
+              if (pending !== undefined) {
+                pending.event = event;
+              }
+            },
+          };
+          const result = await tool.handler(args as Record<string, unknown>, {
+            sessionId: extra.sessionId,
+            signal: extra.signal,
+            requestId: extra.requestId,
+            auditScope,
+          });
           return result as unknown as CallToolResult;
         },
       );
@@ -222,6 +263,17 @@ export function createMcpServer(deps: McpServerDeps): McpServerController {
     });
   };
 
+  /** One in-flight tools/call awaiting its response, correlated by request id. */
+  interface PendingCall {
+    tool: string;
+    startMs: number;
+    /**
+     * Rich audit event recorded by the tool handler (via {@link McpToolAuditScope}).
+     * When set, it replaces the framework's baseline entry.
+     */
+    event?: Omit<AuditEvent, "timestamp" | "durationMs">;
+  }
+
   /**
    * Creates a session (SDK server + transport) wired for this request. The
    * audit wrapper records every tools/call: start on the inbound request, the
@@ -243,8 +295,9 @@ export function createMcpServer(deps: McpServerDeps): McpServerController {
       },
     });
 
-    // Audit auto-record: even with zero tools, every tools/call gets an entry.
-    const pendingCalls = new Map<RequestId, { tool: string; startMs: number }>();
+    // Audit auto-record: every tools/call gets an entry, enriched by the tool
+    // handler when it records through its audit scope.
+    const pendingCalls = new Map<RequestId, PendingCall>();
     const previousOnMessage = transport.onmessage;
     transport.onmessage = (message: JSONRPCMessage) => {
       if (isJSONRPCRequest(message) && (message as JSONRPCRequest).method === "tools/call") {
@@ -269,16 +322,20 @@ export function createMcpServer(deps: McpServerDeps): McpServerController {
                 typeof message.result === "object" &&
                 "isError" in message.result &&
                 message.result.isError === true);
-            auditRecorder.record({
-              timestamp: new Date().toISOString(),
+            const baseline: Omit<AuditEvent, "timestamp" | "durationMs"> = {
               tool: pending.tool,
               repository: "",
               inputSummary: "",
               filesAccessed: 0,
               linesAccessed: 0,
               bytesReturned: 0,
-              durationMs: Math.round(performance.now() - pending.startMs),
               result: isError ? "error" : "success",
+            };
+            auditRecorder.record({
+              ...baseline,
+              ...pending.event,
+              timestamp: new Date().toISOString(),
+              durationMs: Math.round(performance.now() - pending.startMs),
             });
           }
         }
@@ -286,7 +343,7 @@ export function createMcpServer(deps: McpServerDeps): McpServerController {
       return originalSend(message, options);
     };
 
-    const server = buildSessionServer();
+    const server = buildSessionServer(pendingCalls);
     await server.connect(transport);
     session = { server, transport };
     return session;
@@ -384,6 +441,7 @@ export function createMcpServer(deps: McpServerDeps): McpServerController {
 export async function startMcpServer(deps: StartMcpServerDeps): Promise<McpServerHandle> {
   const { config, logger } = deps;
   const controller = createMcpServer(deps);
+  deps.registerTools?.(controller);
 
   const maxPort = Math.min(config.port + PORT_FALLBACK_MAX, 65535);
   let handle: ServerHandle | undefined;
