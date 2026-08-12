@@ -72,20 +72,38 @@ export interface SearchCodeDeps {
   /** Data directory; ripgrep may be bundled at `<dataDir>/bin`. */
   dataDir?: string;
   log: Logger;
+  /**
+   * Configured §50 search budgets (Task 19 settings). Omitted → shared
+   * constants (default 50, hard 200), identical to the pre-settings behaviour.
+   */
+  limits?: SearchLimitsConfig;
   /** Injectable discovery for tests (defaults to `findRipgrepBinary`). */
   findRg?: (log: Logger) => Promise<RipgrepDiscovery>;
 }
 
+/** Configured search budgets (plan §49/§50). */
+export interface SearchLimitsConfig {
+  /** The daemon's default budget when the client omits `max_results`. */
+  maxSearchResults: number;
+  /** Absolute cap no request may exceed. */
+  hardMaxSearchResults: number;
+}
+
 /**
- * Clamps the requested budget to `[1, hard]` (§50 default 50 / hard 200).
+ * Clamps the requested budget to `[1, hardMax]` (§50 default 50 / hard 200).
  * Malformed or non-finite input (`NaN`, a string from a lax MCP client, …)
- * degrades to the default instead of producing a `NaN` that would reach
- * ripgrep's `--max-count`.
+ * degrades to the soft default instead of producing a `NaN` that would reach
+ * ripgrep's `--max-count`. The soft default and hard cap are configurable;
+ * when omitted they are the shared §50 constants.
  */
-export function clampSearchLimit(maxResults: number | undefined): number {
+export function clampSearchLimit(
+  maxResults: number | undefined,
+  softDefault = MAX_SEARCH_RESULTS,
+  hardMax = HARD_MAX_SEARCH_RESULTS,
+): number {
   const requested =
-    maxResults === undefined || !Number.isFinite(maxResults) ? MAX_SEARCH_RESULTS : Math.floor(maxResults);
-  return Math.min(Math.max(1, requested), HARD_MAX_SEARCH_RESULTS);
+    maxResults === undefined || !Number.isFinite(maxResults) ? softDefault : Math.floor(maxResults);
+  return Math.min(Math.max(1, requested), hardMax);
 }
 
 /**
@@ -96,8 +114,13 @@ export function clampSearchLimit(maxResults: number | undefined): number {
 export async function searchCode(deps: SearchCodeDeps, input: SearchCodeInput): Promise<SearchResponse> {
   const { repository, log } = deps;
   const query = input.query;
-  const maxResults = clampSearchLimit(input.max_results);
-  const limits = { maxResults, hardMaxResults: HARD_MAX_SEARCH_RESULTS };
+  const hardMaxResults = deps.limits?.hardMaxSearchResults ?? HARD_MAX_SEARCH_RESULTS;
+  const maxResults = clampSearchLimit(
+    input.max_results,
+    deps.limits?.maxSearchResults,
+    hardMaxResults,
+  );
+  const limits = { maxResults, hardMaxResults };
 
   // Sandbox the optional scope BEFORE any search — a resolved scope outside
   // the repository is a denial, never a query.

@@ -8,11 +8,32 @@
  * need without a web of constructor arguments.
  */
 import type { AuditSink } from "./audit/recorder.js";
+import type { AuditStore } from "./audit/store.js";
 import type { DaemonConfig } from "./config/index.js";
+import type { SettingsStore } from "./config/settings.js";
 import type { GitService } from "./git/index.js";
 import type { IndexService } from "./indexer/service.js";
 import type { Logger } from "./logging/index.js";
 import type { RepositoryRegistry } from "./repository/registry.js";
+
+/**
+ * A built-in prompt template (Task 12 ships `@repobridge/prompts` with these;
+ * the daemon's management API exposes them read-only via `GET /api/templates`).
+ * The shape matches the future package's export so wiring the real templates in
+ * is a one-line change.
+ */
+export interface PromptTemplate {
+  id: string;
+  name: string;
+  description: string;
+  template: string;
+}
+
+/** Supplies the built-in prompt templates the UI's Templates page displays. */
+export interface PromptTemplateProvider {
+  /** The built-in templates, newest/authoritative order. */
+  templates(): readonly PromptTemplate[];
+}
 
 /** Everything the daemon owns that the MCP layer may need. */
 export interface DaemonServices {
@@ -30,6 +51,20 @@ export interface DaemonServices {
   /** SQLite index service (Task 5); wired in by Task 17's tools. */
   indexService?: IndexService;
   /**
+   * The durable queryable audit store (list/count/clear) the management API
+   * reads. The daemon injects it alongside the {@link audit} sink.
+   */
+  auditStore?: AuditStore;
+  /**
+   * Runtime-configurable settings (Task 19). When present, the MCP tools
+   * enforce CONFIGURED limits and the index/git services pick up user
+   * preferences; when absent (tool tests) they fall back to the shared §50
+   * constants, keeping behaviour identical.
+   */
+  settings?: SettingsStore;
+  /** Built-in prompt templates (Task 12) exposed read-only by the management API. */
+  prompts?: PromptTemplateProvider;
+  /**
    * Open extension bag for services not yet surfaced to MCP. Currently holds
    * the daemon session secret (§53) reserved for future management endpoints.
    */
@@ -42,12 +77,18 @@ export function createDaemonServices(deps: {
   logger: Logger;
   registry: RepositoryRegistry;
   audit: AuditSink;
+  auditStore?: AuditStore;
+  settings?: SettingsStore;
+  prompts?: PromptTemplateProvider;
 }): DaemonServices {
   return {
     config: deps.config,
     logger: deps.logger,
     registry: deps.registry,
     audit: deps.audit,
+    auditStore: deps.auditStore,
+    settings: deps.settings,
+    prompts: deps.prompts,
     extensions: {},
   };
 }

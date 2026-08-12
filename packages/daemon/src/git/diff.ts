@@ -158,6 +158,7 @@ export async function getDiff(
   run: GitRun,
   repoRoot: string,
   request: DiffRequest = {},
+  maxBytes: number = MAX_GIT_DIFF_BYTES,
 ): Promise<GitDiff> {
   const [textResult, numstatResult] = await Promise.all([
     run(buildDiffArgs(request), { cwd: repoRoot }),
@@ -178,6 +179,6 @@ export async function getDiff(
     insertions: changedFiles.reduce((sum, file) => sum + file.addedLines, 0),
     deletions: changedFiles.reduce((sum, file) => sum + file.removedLines, 0),
   };
-  const { text, truncated } = truncateDiffUtf8(textResult.stdout, MAX_GIT_DIFF_BYTES);
+  const { text, truncated } = truncateDiffUtf8(textResult.stdout, maxBytes);
   return { changedFiles, stats, diff: text, truncated };
 }

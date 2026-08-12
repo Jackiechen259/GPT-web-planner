@@ -12,6 +12,7 @@
  * keeps working — only git tools are disabled) and GIT_COMMAND_FAILED for any
  * other unexpected git exit. Callers surface the message to ChatGPT verbatim.
  */
+import { MAX_GIT_DIFF_BYTES } from "@repobridge/shared";
 import type { DaemonConfig } from "../config/index.js";
 import type { Logger } from "../logging/index.js";
 import { getDiff as diffInRepo, type DiffRequest, type GitDiff } from "./diff.js";
@@ -54,6 +55,13 @@ export interface GitServiceDeps {
   /** Resolved daemon config; only `gitPath` is used. */
   config: Pick<DaemonConfig, "gitPath">;
   logger: Logger;
+  /**
+   * Call-time provider of the configured §50 diff byte budget (Task 19
+   * settings). When omitted the diff is truncated at the shared
+   * {@link MAX_GIT_DIFF_BYTES}. A function (not a value) so a settings update
+   * takes effect without restarting the daemon.
+   */
+  maxGitDiffBytes?: () => number;
 }
 
 export interface GitService {
@@ -130,7 +138,8 @@ export function createGitService(deps: GitServiceDeps): GitService {
     },
     async getDiff(canonicalRoot: string, request: DiffRequest = {}): Promise<GitDiff> {
       const repoRoot = await requireRepoRoot(canonicalRoot);
-      return diffInRepo(run, repoRoot, request);
+      const maxBytes = deps.maxGitDiffBytes?.() ?? MAX_GIT_DIFF_BYTES;
+      return diffInRepo(run, repoRoot, request, maxBytes);
     },
     async getLog(canonicalRoot: string, request: LogRequest = {}): Promise<GitLog> {
       const repoRoot = await requireRepoRoot(canonicalRoot);

@@ -21,12 +21,11 @@ import { join, relative } from "node:path";
 import { z } from "zod";
 import type { AuditEvent, DaemonErrorCode, Repository } from "@repobridge/shared";
 import {
+  HARD_MAX_DIRECTORY_ENTRIES,
   HARD_MAX_READ_BYTES,
-  HARD_MAX_READ_LINES,
   HARD_MAX_SEARCH_RESULTS,
-  MAX_READ_BYTES,
-  MAX_READ_LINES,
-  MAX_DEPENDENCY_NODES,
+  MAX_DIRECTORY_ENTRIES,
+  MAX_SEARCH_RESULTS,
   findReferencesInputSchema,
   findSymbolInputSchema,
   getFileSymbolsInputSchema,
@@ -49,6 +48,11 @@ import { openIndexDb } from "../indexer/db.js";
 import { createIndexService } from "../indexer/service.js";
 import { BINARY_SNIFF_BYTES, isBinarySample, MANIFEST_FILENAMES } from "../security/classify.js";
 import { createIgnoreMatcher } from "../security/ignore.js";
+import {
+  DEFAULT_LIMITS,
+  limitsFromSettings,
+  type ResolvedLimits,
+} from "../security/limits.js";
 import {
   pathOutsideRepository,
   PathOutsideRepositoryError,
@@ -558,17 +562,38 @@ function formatSymbol(symbol: { name: string; kind: string; startLine?: number; 
  */
 export function registerAllTools(controller: McpServerController, services: DaemonServices): number {
   if (services.gitService === undefined) {
-    services.gitService = createGitService({ config: services.config, logger: services.logger });
+    services.gitService = createGitService({
+      config: services.config,
+      logger: services.logger,
+      // Configured §50 diff budget, read at call time so PUT /api/settings takes
+      // effect without a restart. Falls back to the shared constant.
+      maxGitDiffBytes: () =>
+        services.settings !== undefined
+          ? limitsFromSettings(services.settings.get()).maxGitDiffBytes
+          : DEFAULT_LIMITS.maxGitDiffBytes,
+    });
   }
   if (services.indexService === undefined) {
     services.indexService = createIndexService({
       dataDir: services.config.appDataDir,
       registry: services.registry,
       logger: services.logger,
+      ...(services.settings !== undefined
+        ? { extraPatterns: services.settings.get().customIgnorePatterns }
+        : {}),
     });
   }
   const git = services.gitService;
   const indexService = services.indexService;
+
+  /**
+   * Resolves the effective §50 limits at call time so a settings update takes
+   * effect immediately. Without a settings store (tool tests) it is always
+   * {@link DEFAULT_LIMITS} — identical to the constants-as-defaults behaviour
+   * the tool tests were written against.
+   */
+  const limits = (): ResolvedLimits =>
+    services.settings !== undefined ? limitsFromSettings(services.settings.get()) : DEFAULT_LIMITS;
 
   const register = <S extends z.ZodType>(
     name: string,
@@ -740,6 +765,17 @@ export function registerAllTools(controller: McpServerController, services: Daem
     }
 
     const matcher = createIgnoreMatcher();
+    // §50 budget: the schema pre-fills the shared soft default (500); treat that
+    // as "unspecified" so a configured soft default applies, then clamp to the
+    // configured hard cap (itself bounded by the schema's absolute ceiling).
+    const lim = limits();
+    const entryBudget = Math.min(
+      Math.max(
+        1,
+        Math.floor(input.max_entries === MAX_DIRECTORY_ENTRIES ? lim.maxDirectoryEntries : input.max_entries),
+      ),
+      Math.min(lim.hardMaxDirectoryEntries, HARD_MAX_DIRECTORY_ENTRIES),
+    );
     const entries: { path: string; name: string; type: "dir" | "file" }[] = [];
     let truncated = false;
     const queue: { abs: string; rel: string; depth: number }[] = [
@@ -761,7 +797,7 @@ export function registerAllTools(controller: McpServerController, services: Daem
         const isDir = entry.isDirectory();
         const ignored = isDir ? matcher.isIgnored(childRel, true) : matcher.isIgnored(childRel, false);
         if (ignored) continue;
-        if (entries.length >= input.max_entries) {
+        if (entries.length >= entryBudget) {
           truncated = true;
           break;
         }
@@ -799,6 +835,7 @@ export function registerAllTools(controller: McpServerController, services: Daem
 
     const db = repo.indexStatus === "ready" ? openIndexDb(repo.id, services.config.appDataDir) : null;
     try {
+      const lim = limits();
       const response = await searchCode(
         {
           repository: { id: repo.id, canonicalRootPath: repo.canonicalRootPath },
@@ -806,8 +843,20 @@ export function registerAllTools(controller: McpServerController, services: Daem
           rgPath: services.config.rgPath,
           dataDir: services.config.appDataDir,
           log: services.logger,
+          // §50 configured budgets: the soft default governs an unspecified
+          // request; the hard cap bounds any explicit request.
+          limits: {
+            maxSearchResults: lim.maxSearchResults,
+            hardMaxSearchResults: lim.hardMaxSearchResults,
+          },
         },
-        input,
+        {
+          ...input,
+          // The schema pre-fills the shared soft default (50); treat it as
+          // "unspecified" so the configured soft default applies.
+          max_results:
+            input.max_results === MAX_SEARCH_RESULTS ? lim.maxSearchResults : input.max_results,
+        },
       );
       // §8 belt-and-braces: ripgrep skips hidden files by default, but the FTS
       // fallback indexes config files too — never surface a sensitive-file hit.
@@ -909,12 +958,13 @@ export function registerAllTools(controller: McpServerController, services: Daem
         audit: { repository: repo.id, inputSummary: summary, result: "error" },
       };
     }
+    const lim = limits();
     const lineBudget =
       input.end_line === undefined
-        ? MAX_READ_LINES
-        : Math.min(input.end_line - startLine + 1, HARD_MAX_READ_LINES);
+        ? lim.maxReadLines
+        : Math.min(input.end_line - startLine + 1, lim.hardMaxReadLines);
 
-    const window = readFileWindow(abs, startLine, lineBudget, MAX_READ_BYTES);
+    const window = readFileWindow(abs, startLine, lineBudget, lim.maxReadBytes);
     let text = window.lines.join("\n");
     if (window.truncated) {
       text += `\n${JSON.stringify(
@@ -982,7 +1032,14 @@ export function registerAllTools(controller: McpServerController, services: Daem
     const repo = gate.value;
 
     return withIndexGate(services, repo, summary, async (db) => {
-      const maxResults = Math.min(Math.floor(input.max_results), HARD_MAX_SEARCH_RESULTS);
+      const lim = limits();
+      const maxResults = Math.min(
+        Math.max(
+          1,
+          Math.floor(input.max_results === MAX_SEARCH_RESULTS ? lim.maxSearchResults : input.max_results),
+        ),
+        Math.min(lim.hardMaxSearchResults, HARD_MAX_SEARCH_RESULTS),
+      );
       const found = findSymbol(db, input.query, input.kind, maxResults + 1);
       const truncated = found.length > maxResults;
       const results = found.slice(0, maxResults).map((r) => ({
@@ -1049,12 +1106,15 @@ export function registerAllTools(controller: McpServerController, services: Daem
     return withIndexGate(services, repo, summary, async (db) => {
       let trace;
       try {
+        const lim = limits();
         trace = traceDependencies({
           db,
           filePath: rel,
           direction: input.direction,
-          maxDepth: input.depth,
-          maxNodes: MAX_DEPENDENCY_NODES,
+          // §50 depth budget: the schema pre-fills the shared default (5); the
+          // configured budget acts as a ceiling so lowering it takes effect.
+          maxDepth: Math.min(input.depth, lim.maxDependencyDepth),
+          maxNodes: lim.maxDependencyNodes,
         });
       } catch (err) {
         if (err instanceof DependencyFileNotFoundError) {
