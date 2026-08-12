@@ -6,9 +6,13 @@
  * the modules under src/.
  */
 import { join } from "node:path";
+import { createAuditRecorder } from "./audit/recorder.js";
 import { loadConfig } from "./config/index.js";
 import { createLogger, type Logger } from "./logging/index.js";
-import { PortInUseError, startServer } from "./server/index.js";
+import { generateSessionSecret } from "./mcp/session-secret.js";
+import { startMcpServer } from "./mcp/server.js";
+import { createRepositoryRegistry } from "./repository/registry.js";
+import { createDaemonServices } from "./services.js";
 import { VERSION } from "./version.js";
 
 /** A service that can be stopped as part of graceful shutdown. */
@@ -95,20 +99,23 @@ async function main(): Promise<void> {
     dataDir: config.appDataDir,
   });
 
+  const registry = createRepositoryRegistry(config.appDataDir, logger);
+  const audit = createAuditRecorder(logger);
+  const services = createDaemonServices({ config, logger, registry, audit });
+
+  // Plan §53: one random secret per launch, held for the future management
+  // endpoints (Task 19). Never exposed over MCP, never logged.
+  const sessionSecret = generateSessionSecret();
+  services.extensions.sessionSecret = sessionSecret;
+
   let handle;
   try {
-    handle = startServer(config, logger);
+    handle = await startMcpServer({ config, logger, services, auditRecorder: audit });
   } catch (err) {
-    if (err instanceof PortInUseError) {
-      logger.error("failed to start server", {
-        error: err.message,
-        host: err.host,
-        port: err.port,
-      });
-      process.exit(1);
-      return;
-    }
-    throw err;
+    const message = err instanceof Error ? err.message : String(err);
+    logger.error("failed to start MCP server", { error: message });
+    process.exit(1);
+    return;
   }
 
   logger.info("RepoBridge daemon ready", {
@@ -117,7 +124,15 @@ async function main(): Promise<void> {
     pid: process.pid,
   });
 
-  const shutdown = createShutdownCoordinator(handle, logger);
+  const shutdown = createShutdownCoordinator(
+    {
+      stop: async () => {
+        await handle.stop();
+        audit.stop();
+      },
+    },
+    logger,
+  );
   process.on("SIGINT", () => {
     void shutdown.trigger("SIGINT");
   });

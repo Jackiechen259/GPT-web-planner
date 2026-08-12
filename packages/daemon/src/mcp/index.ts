@@ -1,6 +1,8 @@
 /**
- * MCP server layer — placeholder.
- * The Streamable HTTP MCP server and its tools arrive in a later task (plan §18–§30).
- * Exists so the directory slot is defined; nothing consumes it yet.
+ * MCP server layer (plan §18–§30) — Streamable HTTP transport, session secret,
+ * error mapping and the tool-registration framework the tools task builds on.
  */
-export type McpServer = object;
+export * from "./errors.js";
+export * from "./http-adapter.js";
+export * from "./server.js";
+export * from "./session-secret.js";

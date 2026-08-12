@@ -1,5 +1,5 @@
 /**
- * Audit log — placeholder.
- * Per-MCP-request audit events arrive in a later task (plan §33).
+ * Audit log (plan §33) — in-memory recorder wiring MCP tool calls into a
+ * ring buffer. The security task upgrades it to SQLite persistence.
  */
-export type AuditLog = object;
+export * from "./recorder.js";

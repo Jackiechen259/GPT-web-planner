@@ -3,8 +3,9 @@
  *
  * The daemon binds exclusively to the configured loopback host (plan §3
  * forbids 0.0.0.0 / LAN interfaces by default — only local processes can reach
- * it). `GET /health` reports process liveness; `POST /mcp` is a placeholder
- * until the real MCP server lands in a later task (plan §18–§30).
+ * it). `GET /health` reports process liveness; `GET/POST/DELETE /mcp` are
+ * delegated to the MCP framework when an {@link mcpHandler} is supplied
+ * (plan §18–§30), falling back to a 501 placeholder otherwise.
  */
 import type { Server } from "bun";
 import { MCP_ENDPOINT_PATH } from "@repobridge/shared";
@@ -21,6 +22,23 @@ export interface ServerHandle {
   /** Base URL of the running server, e.g. "http://127.0.0.1:39871". */
   url: string;
 }
+
+/**
+ * A request handler for a routed path. Returns a web-standard Response, which
+ * Bun.serve relays to the client verbatim (including SSE streaming bodies).
+ */
+export type HttpRequestHandler = (request: Request) => Promise<Response> | Response;
+
+export interface StartServerOptions {
+  /**
+   * When supplied, `GET/POST/DELETE /mcp` requests are delegated to it. Without
+   * it, `POST /mcp` answers 501 and other /mcp methods answer 404.
+   */
+  mcpHandler?: HttpRequestHandler;
+}
+
+/** HTTP methods routed to the MCP handler when one is configured. */
+const MCP_METHODS: ReadonlySet<string> = new Set(["GET", "POST", "DELETE"]);
 
 /** Thrown when the configured port is already bound by another process. */
 export class PortInUseError extends Error {
@@ -43,7 +61,7 @@ function isEaddrInUse(err: unknown): err is { code: string } {
   );
 }
 
-function handleRequest(req: Request): Response {
+function handleRequest(req: Request, mcpHandler?: HttpRequestHandler): Response | Promise<Response> {
   const { pathname } = new URL(req.url);
 
   if (req.method === "GET" && pathname === "/health") {
@@ -55,11 +73,16 @@ function handleRequest(req: Request): Response {
     });
   }
 
-  if (req.method === "POST" && pathname === MCP_ENDPOINT_PATH) {
-    return Response.json(
-      { error: "not_implemented", message: "MCP endpoint arrives in a later task." },
-      { status: 501 },
-    );
+  if (pathname === MCP_ENDPOINT_PATH) {
+    if (mcpHandler !== undefined && MCP_METHODS.has(req.method)) {
+      return mcpHandler(req);
+    }
+    if (req.method === "POST") {
+      return Response.json(
+        { error: "not_implemented", message: "MCP endpoint arrives in a later task." },
+        { status: 501 },
+      );
+    }
   }
 
   return Response.json({ error: "not_found", message: "Not found." }, { status: 404 });
@@ -68,13 +91,14 @@ function handleRequest(req: Request): Response {
 /**
  * Starts the HTTP server on the configured host/port. Throws {@link PortInUseError}
  * when the port is already occupied. The entrypoint turns that into a clear log
- * line and a non-zero exit.
- *
- * TODO(plan §18): "If occupied, offer another free local port" — auto port
- * fallback is a later task; for now an occupied port is a fatal startup error.
+ * line and a non-zero exit; `startMcpServer` drives the port-fallback loop.
  */
-export function startServer(config: DaemonConfig, logger: Logger): ServerHandle {
-  const server = bindServer(config);
+export function startServer(
+  config: DaemonConfig,
+  logger: Logger,
+  options: StartServerOptions = {},
+): ServerHandle {
+  const server = bindServer(config, options.mcpHandler);
   logger.info("http server listening", {
     host: config.host,
     port: server.port,
@@ -90,13 +114,18 @@ export function startServer(config: DaemonConfig, logger: Logger): ServerHandle 
   };
 }
 
-/** Binds the loopback listener, mapping EADDRINUSE to {@link PortInUseError}. */
-function bindServer(config: DaemonConfig): Server<undefined> {
+/**
+ * Binds the loopback listener, mapping EADDRINUSE to {@link PortInUseError}.
+ * SSE streams are long-lived, so `idleTimeout` is disabled — otherwise Bun
+ * would tear down the MCP event stream after 10s.
+ */
+function bindServer(config: DaemonConfig, mcpHandler?: HttpRequestHandler): Server<undefined> {
   try {
     return Bun.serve({
       hostname: config.host,
       port: config.port,
-      fetch: handleRequest,
+      idleTimeout: 0,
+      fetch: (request) => handleRequest(request, mcpHandler),
     });
   } catch (err) {
     if (isEaddrInUse(err)) {
