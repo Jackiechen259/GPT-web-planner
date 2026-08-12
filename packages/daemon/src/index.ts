@@ -11,6 +11,7 @@ import { loadConfig } from "./config/index.js";
 import { createLogger, type Logger } from "./logging/index.js";
 import { generateSessionSecret } from "./mcp/session-secret.js";
 import { startMcpServer } from "./mcp/server.js";
+import { registerAllTools } from "./mcp/tools.js";
 import { createRepositoryRegistry } from "./repository/registry.js";
 import { createDaemonServices } from "./services.js";
 import { VERSION } from "./version.js";
@@ -110,7 +111,15 @@ async function main(): Promise<void> {
 
   let handle;
   try {
-    handle = await startMcpServer({ config, logger, services, auditRecorder: audit });
+    handle = await startMcpServer({
+      config,
+      logger,
+      services,
+      auditRecorder: audit,
+      registerTools: (controller) => {
+        registerAllTools(controller, services);
+      },
+    });
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     logger.error("failed to start MCP server", { error: message });
