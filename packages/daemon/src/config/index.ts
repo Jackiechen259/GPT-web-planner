@@ -35,6 +35,14 @@ export interface DaemonConfig {
    * keeps working.
    */
   readonly gitPath?: string;
+  /**
+   * Management API session secret (plan §53, Task 19). The Tauri host generates
+   * it (32 random bytes, base64url) and passes it at launch via env
+   * `REPOBRIDGE_MANAGEMENT_SECRET` or `--management-secret`. Every `/api/*`
+   * route requires `Authorization: Bearer <secret>`; when it is undefined the
+   * management routes DENY all requests (fail closed). Never logged.
+   */
+  readonly managementSecret?: string;
 }
 
 /** Raw CLI flag values before parsing/merging. */
@@ -45,6 +53,7 @@ export interface CliOptions {
   dataDir?: string;
   rgPath?: string;
   gitPath?: string;
+  managementSecret?: string;
 }
 
 /** Thrown when configuration is invalid; the entrypoint reports it and exits non-zero. */
@@ -64,6 +73,7 @@ const VALUE_FLAGS: Readonly<Record<string, keyof CliOptions>> = {
   "--data-dir": "dataDir",
   "--rg-path": "rgPath",
   "--git-path": "gitPath",
+  "--management-secret": "managementSecret",
 };
 
 /** Default daemon data directory: `<os homedir>/.repobridge`. */
@@ -138,6 +148,7 @@ export function loadConfig(args: readonly string[], options: LoadConfigOptions =
   const logLevel = parseLogLevel(cli.logLevel ?? env.REPOBRIDGE_LOG_LEVEL ?? "info");
   const rgPath = cli.rgPath ?? env.REPOBRIDGE_RG_PATH;
   const gitPath = cli.gitPath ?? env.REPOBRIDGE_GIT_PATH;
+  const managementSecret = cli.managementSecret ?? env.REPOBRIDGE_MANAGEMENT_SECRET;
 
-  return Object.freeze({ host, port, appDataDir, logLevel, rgPath, gitPath });
+  return Object.freeze({ host, port, appDataDir, logLevel, rgPath, gitPath, managementSecret });
 }

@@ -85,6 +85,27 @@ describe("config precedence", () => {
     expect(loadConfig([], { env: EMPTY_ENV }).gitPath).toBeUndefined();
   });
 
+  it("reads the management secret from the environment", () => {
+    const config = loadConfig([], { env: { REPOBRIDGE_MANAGEMENT_SECRET: "env-secret" } });
+    expect(config.managementSecret).toBe("env-secret");
+  });
+
+  it("reads the management secret from a CLI flag, overriding the environment", () => {
+    const config = loadConfig(["--management-secret", "cli-secret"], {
+      env: { REPOBRIDGE_MANAGEMENT_SECRET: "env-secret" },
+    });
+    expect(config.managementSecret).toBe("cli-secret");
+  });
+
+  it("accepts the --management-secret=value form", () => {
+    const config = loadConfig(["--management-secret=inline-secret"], { env: EMPTY_ENV });
+    expect(config.managementSecret).toBe("inline-secret");
+  });
+
+  it("defaults the management secret to undefined", () => {
+    expect(loadConfig([], { env: EMPTY_ENV }).managementSecret).toBeUndefined();
+  });
+
   it("ignores unknown flags for forward compatibility", () => {
     const config = loadConfig(["--unknown-flag", "value"], { env: EMPTY_ENV });
     expect(config.port).toBe(DEFAULT_MCP_PORT);
