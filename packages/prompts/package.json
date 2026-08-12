@@ -1,0 +1,29 @@
+{
+  "name": "@repobridge/prompts",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Built-in RepoBridge prompt templates — typed, copyable, editable prompt strings for the ChatGPT Web workflow (plan §44-§48).",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "pnpm build",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "vitest run",
+    "lint": "eslint .",
+    "sync": "bun scripts/sync-templates.ts"
+  },
+  "devDependencies": {
+    "@types/node": "24.13.3"
+  }
+}

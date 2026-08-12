@@ -5,6 +5,7 @@
  * then owns graceful shutdown on SIGINT/SIGTERM. All business logic lives in
  * the modules under src/.
  */
+import { BUILTIN_PROMPT_TEMPLATES } from "@repobridge/prompts";
 import { join } from "node:path";
 import { createAuditStore } from "./audit/store.js";
 import { loadConfig } from "./config/index.js";
@@ -121,9 +122,9 @@ async function main(): Promise<void> {
     audit,
     auditStore: audit,
     settings,
-    // The built-in prompt templates ship in @repobridge/prompts (a later
-    // task). Until then GET /api/templates returns an empty list.
-    prompts: { templates: () => [] },
+    // Built-in prompt templates from @repobridge/prompts (plan §44-§48): the
+    // management API exposes them read-only via GET /api/templates.
+    prompts: { templates: () => BUILTIN_PROMPT_TEMPLATES },
   });
 
   // Plan §53: the MCP framework generates a per-launch secret for its own

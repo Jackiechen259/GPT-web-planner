@@ -17,10 +17,11 @@ import type { Logger } from "./logging/index.js";
 import type { RepositoryRegistry } from "./repository/registry.js";
 
 /**
- * A built-in prompt template (Task 12 ships `@repobridge/prompts` with these;
- * the daemon's management API exposes them read-only via `GET /api/templates`).
- * The shape matches the future package's export so wiring the real templates in
- * is a one-line change.
+ * A built-in prompt template exposed read-only by the management API via
+ * `GET /api/templates`. Structurally identical to `@repobridge/prompts`'
+ * `PromptTemplate` (the daemon's `prompts` provider is wired to that package's
+ * `BUILTIN_PROMPT_TEMPLATES` in the entrypoint); the local interface lets
+ * management.ts route against it without importing the package.
  */
 export interface PromptTemplate {
   id: string;

@@ -24,6 +24,7 @@ import {
   MAX_READ_LINES,
   MAX_SEARCH_RESULTS,
 } from "@repobridge/shared";
+import { BUILTIN_PROMPT_TEMPLATES } from "@repobridge/prompts";
 import { createAuditStore, type AuditStore } from "../audit/store.js";
 import type { DaemonConfig } from "../config/index.js";
 import { createSettingsStore, type SettingsStore } from "../config/settings.js";
@@ -55,16 +56,8 @@ const silentLogger = createLogger({ level: "error", console: false });
 
 const TEST_SECRET = "test-management-secret";
 
-/** Five built-in prompt templates, matching the future @repobridge/prompts shape. */
-const STUB_TEMPLATES: readonly PromptTemplate[] = [
-  { id: "default", name: "Default", description: "Generic task prompt", template: "You are helping with {{task}}." },
-  { id: "code-review", name: "Code Review", description: "Review a diff", template: "Review the diff for {{repo}}." },
-  { id: "bug-fix", name: "Bug Fix", description: "Diagnose and fix a bug", template: "Fix the bug in {{file}}." },
-  { id: "refactor", name: "Refactor", description: "Refactor code safely", template: "Refactor {{file}}." },
-  { id: "setup", name: "Setup", description: "Set up the workspace", template: "Set up {{repo}}." },
-];
-
-const STUB_PROMPTS: PromptTemplateProvider = { templates: () => STUB_TEMPLATES };
+/** The six real built-in templates from @repobridge/prompts (5 + setup-test). */
+const REAL_PROMPTS: PromptTemplateProvider = { templates: () => BUILTIN_PROMPT_TEMPLATES };
 
 /**
  * Hermetic git facade for the status route. The real service spawns `git
@@ -103,7 +96,7 @@ interface HarnessOptions {
   index?: boolean;
   /** Wire a real read-only git service (status.gitAvailable). */
   git?: boolean;
-  /** Template provider; defaults to the 5-fixture stub, null disables it. */
+  /** Template provider; defaults to the real @repobridge/prompts, null disables it. */
   prompts?: PromptTemplateProvider | null;
   /** Management secret; defaults to TEST_SECRET. */
   managementSecret?: string;
@@ -130,11 +123,12 @@ function startMgmtServer(options: HarnessOptions = {}): Harness {
     : undefined;
   const git = options.git ? STUB_GIT : undefined;
 
-  // undefined → the 5-fixture stub; null → no provider (empty list); a provider
-  // → used verbatim. Written as an if-chain so TS narrows the discriminated case.
+  // undefined → the real @repobridge/prompts templates; null → no provider
+  // (empty list); a provider → used verbatim. Written as an if-chain so TS
+  // narrows the discriminated case.
   let prompts: (() => PromptTemplateProvider | undefined) | undefined;
   if (options.prompts === undefined) {
-    prompts = () => STUB_PROMPTS;
+    prompts = () => REAL_PROMPTS;
   } else if (options.prompts === null) {
     prompts = undefined;
   } else {
@@ -647,19 +641,26 @@ describe("management API — settings", () => {
 });
 
 describe("management API — prompt templates", () => {
-  it("GET /api/templates returns the five built-in templates", async () => {
+  it("GET /api/templates returns the six built-in templates (5 + setup-test)", async () => {
     const h = startMgmtServer();
     const res = await api(h.url, "/api/templates");
     expect(res.status).toBe(200);
     const body = (await res.json()) as { templates: PromptTemplate[] };
-    expect(body.templates).toHaveLength(5);
+    expect(body.templates).toHaveLength(BUILTIN_PROMPT_TEMPLATES.length);
     for (const t of body.templates) {
       expect(typeof t.id).toBe("string");
       expect(typeof t.name).toBe("string");
       expect(typeof t.description).toBe("string");
       expect(typeof t.template).toBe("string");
     }
-    expect(body.templates.map((t) => t.id)).toEqual(STUB_TEMPLATES.map((t) => t.id));
+    expect(body.templates.map((t) => t.id)).toEqual(BUILTIN_PROMPT_TEMPLATES.map((t) => t.id));
+    // The verbatim texts with their plan placeholders make it through the wire.
+    const feature = body.templates.find((t) => t.id === "feature-plan");
+    expect(feature?.template).toContain("{{USER_REQUIREMENT}}");
+    const debug = body.templates.find((t) => t.id === "debug-plan");
+    expect(debug?.template).toContain("{{PROBLEM}}");
+    const setup = body.templates.find((t) => t.id === "setup-test");
+    expect(setup?.template).toContain("Do not use web browsing.");
     await h.stop();
   });
 
