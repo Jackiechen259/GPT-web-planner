@@ -48,6 +48,25 @@ describe("buildDiffArgs (pure)", () => {
     expect(buildDiffArgs({ base: "HEAD", path: "a.ts" })).toEqual(["diff", "HEAD", "--", "a.ts"]);
   });
 
+  it("builds the fixed template for an explicit multi-path scope (paths)", () => {
+    expect(buildDiffArgs({ paths: ["a.ts", "b/c.ts"] })).toEqual(["diff", "--", "a.ts", "b/c.ts"]);
+    expect(buildDiffArgs({ base: "HEAD", paths: ["a.ts", "b/c.ts"] })).toEqual([
+      "diff",
+      "HEAD",
+      "--",
+      "a.ts",
+      "b/c.ts",
+    ]);
+    expect(buildNumstatArgs({ paths: ["a.ts", "b/c.ts"] })).toEqual([
+      "diff",
+      "--numstat",
+      "-z",
+      "--",
+      "a.ts",
+      "b/c.ts",
+    ]);
+  });
+
   it("injects --numstat -z for the stats variant", () => {
     expect(buildNumstatArgs({ base: "HEAD" })).toEqual(["diff", "--numstat", "-z", "HEAD", "--"]);
   });
@@ -57,6 +76,7 @@ describe("buildDiffArgs (pure)", () => {
     expect(() => buildDiffArgs({ base: "-n" })).toThrow(GitArgGuardError);
     expect(() => buildDiffArgs({ base: "HEAD", head: "--help" })).toThrow(GitArgGuardError);
     expect(() => buildNumstatArgs({ path: "-z" })).toThrow(GitArgGuardError);
+    expect(() => buildDiffArgs({ paths: ["a.ts", "--output=/etc/x"] })).toThrow(GitArgGuardError);
   });
 });
 
@@ -154,6 +174,17 @@ describe("getDiff against a real repository", () => {
     writeFileSync(join(repo.dir, "a.txt"), "a changed\n", "utf8");
     writeFileSync(join(repo.dir, "b.txt"), "b changed\n", "utf8");
     const diff = await getDiff(run, repo.dir, { path: "a.txt" });
+    expect(diff.changedFiles).toEqual([{ path: "a.txt", addedLines: 1, removedLines: 1 }]);
+    expect(diff.diff).toContain("a.txt");
+    expect(diff.diff).not.toContain("b.txt");
+  }, GIT_TEST_TIMEOUT);
+
+  it("restricts an unscoped diff to an explicit set of paths", async () => {
+    const repo = makeGitRepo();
+    commitFiles(repo, { "a.txt": "one\n", "b.txt": "two\n" }, "base");
+    writeFileSync(join(repo.dir, "a.txt"), "a changed\n", "utf8");
+    writeFileSync(join(repo.dir, "b.txt"), "b changed\n", "utf8");
+    const diff = await getDiff(run, repo.dir, { paths: ["a.txt"] });
     expect(diff.changedFiles).toEqual([{ path: "a.txt", addedLines: 1, removedLines: 1 }]);
     expect(diff.diff).toContain("a.txt");
     expect(diff.diff).not.toContain("b.txt");

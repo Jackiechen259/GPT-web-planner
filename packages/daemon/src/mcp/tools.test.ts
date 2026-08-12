@@ -12,7 +12,7 @@ import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { MCP_ENDPOINT_PATH } from "@repobridge/shared";
+import { MCP_ENDPOINT_PATH, MAX_READ_BYTES } from "@repobridge/shared";
 import type { AuditRecorder } from "../audit/recorder.js";
 import { createAuditRecorder } from "../audit/recorder.js";
 import type { DaemonConfig } from "../config/index.js";
@@ -49,6 +49,7 @@ interface TestRig {
   repoRoot: string;
   unindexedRepoId: string;
   disabledRepoId: string;
+  gitSecretRepoId: string;
 }
 
 const silentLogger = createLogger({ level: "error", console: false });
@@ -78,6 +79,9 @@ function cleanup(): void {
 const REPO_ROOT = makeTmpDir("repobridge-tools-repo-");
 buildFixtureRepo(REPO_ROOT);
 gitInitFixture(REPO_ROOT);
+
+const SECRET_REPO_ROOT = makeTmpDir("repobridge-tools-secret-");
+buildSecretRepo(SECRET_REPO_ROOT);
 
 /** Builds the fixture repository: source, tests, python, secret, binary, big file. */
 function buildFixtureRepo(dir: string): void {
@@ -121,6 +125,28 @@ function buildFixtureRepo(dir: string): void {
   const wide: string[] = [];
   for (let i = 0; i < 300; i += 1) wide.push(`W${i} ${"y".repeat(2000)}`);
   writeFileSync(join(dir, "wide.txt"), wide.join("\n") + "\n", "utf8");
+  // A file whose FINAL line is dropped exactly by the byte budget: the first
+  // 999 numbered lines fit within MAX_READ_BYTES, the 1000th (final) line
+  // overshoots. With an explicit 1000-line window the byte cap — not the line
+  // cap — truncates on that final line, and read_file must report truncated
+  // instead of silently dropping the last line (regression for the truncated
+  // flag being cleared when the byte budget ends on the file's last line).
+  const edgeContent = "e".repeat(124);
+  const edgeLines: string[] = [];
+  let edgeBytes = 0;
+  for (let no = 1; no <= 999; no += 1) {
+    edgeLines.push(edgeContent);
+    edgeBytes += Buffer.byteLength(`L${no} ${edgeContent}`) + 1;
+  }
+  const edgeLast = "z".repeat(2000);
+  edgeLines.push(edgeLast);
+  const edgeLastBytes = Buffer.byteLength(`L1000 ${edgeLast}`) + 1;
+  if (edgeBytes > MAX_READ_BYTES || edgeBytes + edgeLastBytes <= MAX_READ_BYTES) {
+    throw new Error(
+      `edge fixture must fit 999 lines (${edgeBytes}) and drop its final line (${edgeLastBytes}) over the byte budget`,
+    );
+  }
+  writeFileSync(join(dir, "edge.txt"), edgeLines.join("\n") + "\n", "utf8");
   // Ignored dependency directory (never listed/searched).
   mkdirSync(join(dir, "node_modules", "dep"), { recursive: true });
   writeFileSync(join(dir, "node_modules", "dep", "index.js"), "module.exports = 1;\n", "utf8");
@@ -138,6 +164,30 @@ function gitInitFixture(dir: string): void {
   run([...COMMIT_ARGS, "commit", "-q", "-m", "initial commit"]);
   appendFileSync(join(dir, "README.md"), "\nupdated after commit\n", "utf8");
   writeFileSync(join(dir, "untracked.txt"), "brand new\n", "utf8");
+}
+
+/**
+ * A git repo where the §8-sensitive `.env` is TRACKED and MODIFIED in the
+ * working tree (alongside a safe `src/a.ts`) — the scenario the get_git_diff
+ * denylist fix targets: a diff scoped to `.env` must be denied with the §8
+ * shape, and an unscoped diff must never surface the `.env` hunks or secret
+ * content.
+ */
+function buildSecretRepo(dir: string): void {
+  writeFileSync(join(dir, ".env"), "DATABASE_PASSWORD=topsecret-pw\n", "utf8");
+  mkdirSync(join(dir, "src"), { recursive: true });
+  writeFileSync(join(dir, "src", "a.ts"), "export const a = 1;\n", "utf8");
+  const run = (args: readonly string[]): void => {
+    const r = spawnSync("git", [...args], { cwd: dir, windowsHide: true, encoding: "utf8", env: hermeticGitEnv() });
+    if (r.status !== 0) throw new Error(`git ${args[0]} failed: ${r.stderr}`);
+  };
+  run(["init", "-q", "-b", "main"]);
+  appendFileSync(join(dir, ".git", "config"), "\n[core]\n\tautocrlf = false\n");
+  run(["add", "-A"]);
+  run([...COMMIT_ARGS, "commit", "-q", "-m", "initial"]);
+  // Working-tree changes: a sensitive file and a safe file are both modified.
+  appendFileSync(join(dir, ".env"), "ROTATED_SECRET=must-never-leak\n");
+  appendFileSync(join(dir, "src", "a.ts"), "export const b = 2;\n");
 }
 
 let rig: TestRig;
@@ -234,6 +284,8 @@ beforeAll(async () => {
   const unindexed = registry.add({ name: "unindexed", rootPath: unindexedRoot });
   registry.setMcpEnabled(unindexed.id, true);
   const disabled = registry.add({ name: "disabled", rootPath: REPO_ROOT });
+  const secret = registry.add({ name: "secret-git", rootPath: SECRET_REPO_ROOT });
+  registry.setMcpEnabled(secret.id, true);
 
   const indexService = createIndexService({ dataDir, registry, logger: silentLogger });
   await indexService.startIndexing(repo.id);
@@ -252,7 +304,7 @@ beforeAll(async () => {
     },
   });
 
-  rig = { handle, audit, services, config, repoId: repo.id, repoRoot: REPO_ROOT, unindexedRepoId: unindexed.id, disabledRepoId: disabled.id };
+  rig = { handle, audit, services, config, repoId: repo.id, repoRoot: REPO_ROOT, unindexedRepoId: unindexed.id, disabledRepoId: disabled.id, gitSecretRepoId: secret.id };
 
   // Establish the MCP session.
   const initRes = await fetch(`${handle.url}${MCP_ENDPOINT_PATH}`, {
@@ -315,7 +367,7 @@ describe("tools/list", () => {
 describe("list_repositories", () => {
   it("lists authorised repos with id/name/languages/files/index/git — no paths", async () => {
     const payload = resultJson(await call("list_repositories", {}));
-    expect(payload.count).toBe(2); // demo + unindexed (disabled is not MCP-authorized)
+    expect(payload.count).toBe(3); // demo + unindexed + secret-git (disabled is not MCP-authorized)
     const ids = (payload.repositories as { id: string }[]).map((r) => r.id);
     expect(ids).toContain(rig.repoId);
     expect(ids).not.toContain(rig.disabledRepoId);
@@ -469,6 +521,17 @@ describe("read_file", () => {
     expect(Buffer.byteLength(lines.slice(0, -1).join("\n"))).toBeLessThanOrEqual(128 * 1024 + 4000);
   });
 
+  it("reports truncated when the byte budget drops the file's final line", async () => {
+    const out = await call("read_file", { repo_id: rig.repoId, path: "edge.txt", start_line: 1, end_line: 1000 });
+    const lines = out.text.split("\n");
+    // Lines 1..999 fit in the 128 KiB budget; line 1000 (the file's last) is
+    // dropped by the byte cap. The client must be told to page forward instead
+    // of believing it saw the whole file.
+    expect(lines[lines.length - 1]).toMatch(
+      /^\{"truncated":true,"returned_lines":999,"next_start_line":1000\}$/,
+    );
+  });
+
   it("denies sensitive files with the §8 shape", async () => {
     const out = await call("read_file", { repo_id: rig.repoId, path: ".env" });
     expect(out.kind).toBe("result");
@@ -550,6 +613,15 @@ describe("find_references", () => {
       expect(typeof r.approximate).toBe("boolean");
     }
   });
+
+  it("denies a sensitive path scope with the §8 shape", async () => {
+    const out = await call("find_references", { repo_id: rig.repoId, symbol: "OrderService", path: ".env" });
+    expect(out.kind).toBe("result");
+    expect(out.isError).toBe(true);
+    const body = JSON.parse(out.text) as { error: string; path: string };
+    expect(body.error).toBe("sensitive_file_denied");
+    expect(body.path).toBe(".env");
+  });
 });
 
 describe("trace_dependencies", () => {
@@ -569,6 +641,15 @@ describe("trace_dependencies", () => {
 
   it("returns FILE_NOT_FOUND for an unknown file", async () => {
     expectError(await call("trace_dependencies", { repo_id: rig.repoId, path: "src/ghost.ts" }), "FILE_NOT_FOUND");
+  });
+
+  it("denies a sensitive path with the §8 shape", async () => {
+    const out = await call("trace_dependencies", { repo_id: rig.repoId, path: ".env" });
+    expect(out.kind).toBe("result");
+    expect(out.isError).toBe(true);
+    const body = JSON.parse(out.text) as { error: string; path: string };
+    expect(body.error).toBe("sensitive_file_denied");
+    expect(body.path).toBe(".env");
   });
 });
 
@@ -596,6 +677,44 @@ describe("git tools", () => {
     const payload = resultJson(await call("get_git_diff", { repo_id: rig.repoId, path: "README.md" }));
     expect(payload.diff as string).toContain("updated after commit");
     expect(payload.stats.files_changed).toBe(1);
+  }, SLOW_TIMEOUT);
+
+  it("get_git_diff denies a sensitive path scope with the §8 shape", async () => {
+    const out = await call("get_git_diff", { repo_id: rig.gitSecretRepoId, path: ".env" });
+    expect(out.kind).toBe("result");
+    expect(out.isError).toBe(true);
+    const body = JSON.parse(out.text) as { error: string; path: string; message: string };
+    expect(body.error).toBe("sensitive_file_denied");
+    expect(body.path).toBe(".env");
+    expect(body.message).toBe("This file is protected by RepoBridge security policy.");
+  }, SLOW_TIMEOUT);
+
+  it("get_git_diff never returns sensitive-file hunks in an unscoped diff", async () => {
+    const payload = resultJson(await call("get_git_diff", { repo_id: rig.gitSecretRepoId }));
+    const paths = (payload.changed_files as { path: string }[]).map((f) => f.path);
+    expect(paths).not.toContain(".env");
+    expect(paths).toContain("src/a.ts");
+    expect(payload.stats.files_changed).toBe(1);
+    const diff = payload.diff as string;
+    expect(diff).toContain("src/a.ts");
+    expect(diff).not.toContain("DATABASE_PASSWORD");
+    expect(diff).not.toContain("must-never-leak");
+  }, SLOW_TIMEOUT);
+
+  it("get_git_log denies a sensitive path scope with the §8 shape", async () => {
+    const out = await call("get_git_log", { repo_id: rig.repoId, path: ".env" });
+    expect(out.kind).toBe("result");
+    expect(out.isError).toBe(true);
+    const body = JSON.parse(out.text) as { error: string; path: string };
+    expect(body.error).toBe("sensitive_file_denied");
+    expect(body.path).toBe(".env");
+  }, SLOW_TIMEOUT);
+
+  it("get_git_status never names sensitive paths in its changed lists", async () => {
+    const payload = resultJson(await call("get_git_status", { repo_id: rig.gitSecretRepoId }));
+    const unstagedPaths = (payload.unstaged as { path: string }[]).map((f) => f.path);
+    expect(unstagedPaths).not.toContain(".env");
+    expect(unstagedPaths).toContain("src/a.ts");
   }, SLOW_TIMEOUT);
 
   it("get_git_log returns commits with the documented shape", async () => {

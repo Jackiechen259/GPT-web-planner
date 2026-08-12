@@ -514,15 +514,13 @@ function readFileWindow(
 
     let truncated = false;
     if (capped) {
-      // Content already buffered (a partial line) proves more follows the cap.
-      const rest = buffer.trim();
-      if (rest.length > 0) {
-        truncated = true;
-      } else {
-        const probe = Buffer.alloc(CHUNK);
-        const n = readSync(fd, probe, 0, CHUNK, null);
-        truncated = n > 0 && probe.subarray(0, n).toString("utf8").trim().length > 0;
-      }
+      // Any cap hit means at least one requested line was dropped (the line cap,
+      // the byte cap, or an oversized unterminated line), so the returned window
+      // is necessarily incomplete — even when the dropped line was the file's
+      // last line and no further bytes remain on disk. (An earlier probe could
+      // miss that exact case and report truncated=false, silently losing the
+      // final line while the client believed it saw the whole file.)
+      truncated = true;
     } else if (buffer.length > 0) {
       // EOF with an unterminated final line — emit it (no trailing newline).
       if (lineNo >= startLine) {
@@ -1009,6 +1007,8 @@ export function registerAllTools(controller: McpServerController, services: Daem
 
     let scopeRel: string | undefined;
     if (input.path !== undefined) {
+      const denied = sensitiveDenial(repo, input.path, summary);
+      if (denied !== null) return denied;
       const s = sandbox(repo, input.path, summary);
       if (!s.ok) return s;
       scopeRel = toRel(repo, s.value);
@@ -1038,6 +1038,9 @@ export function registerAllTools(controller: McpServerController, services: Daem
     const gate = gateRepository(services, input.repo_id, summary);
     if (!gate.ok) return gate;
     const repo = gate.value;
+
+    const denied = sensitiveDenial(repo, input.path, summary);
+    if (denied !== null) return denied;
 
     const s = sandbox(repo, input.path, summary);
     if (!s.ok) return s;
@@ -1110,19 +1113,25 @@ export function registerAllTools(controller: McpServerController, services: Daem
         audit: { repository: repo.id, inputSummary: summary, result: "error" },
       };
     }
+    // §8: never surface secret files. get_git_status has no path scope to deny,
+    // but its changed-file lists must still not name sensitive paths.
+    const isSensitive = (path: string): boolean => isSensitivePath(repo.canonicalRootPath, path);
+    const staged = status.staged.filter((f) => !isSensitive(f.path));
+    const unstaged = status.unstaged.filter((f) => !isSensitive(f.path));
+    const untracked = status.untracked.filter((path) => !isSensitive(path));
     return {
       result: okJson({
         branch: status.branch,
         has_remote: status.hasRemote,
-        staged: status.staged,
-        unstaged: status.unstaged,
-        untracked: status.untracked,
+        staged,
+        unstaged,
+        untracked,
         ahead_behind: status.aheadBehind,
       }),
       audit: {
         repository: repo.id,
         inputSummary: summary,
-        filesAccessed: status.staged.length + status.unstaged.length + status.untracked.length,
+        filesAccessed: staged.length + unstaged.length + untracked.length,
       },
     };
   });
@@ -1135,6 +1144,8 @@ export function registerAllTools(controller: McpServerController, services: Daem
 
     let pathRel: string | undefined;
     if (input.path !== undefined) {
+      const denied = sensitiveDenial(repo, input.path, summary);
+      if (denied !== null) return denied;
       const s = sandbox(repo, input.path, summary);
       if (!s.ok) return s;
       pathRel = toRel(repo, s.value);
@@ -1143,6 +1154,35 @@ export function registerAllTools(controller: McpServerController, services: Daem
     let diff;
     try {
       diff = await git.getDiff(repo.canonicalRootPath, { base: input.base, head: input.head, path: pathRel });
+      // §8 belt-and-braces: a diff scoped to a sensitive path is denied above,
+      // but an UNscoped diff could still carry sensitive-file hunks. Filter the
+      // change set — drop sensitive paths from changed_files/stats and re-render
+      // the diff text restricted to the remaining safe paths (git only emits
+      // hunks for the paths it is told to diff, so no secret content can
+      // survive). A change set that is entirely sensitive yields an empty diff.
+      if (pathRel === undefined) {
+        const sensitivePaths = diff.changedFiles
+          .filter((f) => isSensitivePath(repo.canonicalRootPath, f.path))
+          .map((f) => f.path);
+        if (sensitivePaths.length > 0) {
+          const safePaths = diff.changedFiles
+            .filter((f) => !isSensitivePath(repo.canonicalRootPath, f.path))
+            .map((f) => f.path);
+          diff =
+            safePaths.length === 0
+              ? {
+                  changedFiles: [],
+                  stats: { filesChanged: 0, insertions: 0, deletions: 0 },
+                  diff: "",
+                  truncated: false,
+                }
+              : await git.getDiff(repo.canonicalRootPath, {
+                  base: input.base,
+                  head: input.head,
+                  paths: safePaths,
+                });
+        }
+      }
     } catch (err) {
       return {
         result: daemonErrorToMcpResult(err),
@@ -1176,6 +1216,8 @@ export function registerAllTools(controller: McpServerController, services: Daem
 
     let pathRel: string | undefined;
     if (input.path !== undefined) {
+      const denied = sensitiveDenial(repo, input.path, summary);
+      if (denied !== null) return denied;
       const s = sandbox(repo, input.path, summary);
       if (!s.ok) return s;
       pathRel = toRel(repo, s.value);

@@ -8,6 +8,7 @@
  *   - base only     → base..worktree
  *   - base + head   → base..head
  *   - optional path → scoped to one repo-relative path
+ *   - optional paths → scoped to an explicit set of repo-relative paths
  *
  * Stats come from `git diff --numstat -z` (NUL-separated, verbatim paths) and
  * the diff text from plain `git diff`. When the rendered text exceeds
@@ -25,6 +26,12 @@ export interface DiffRequest {
   head?: string;
   /** Optional repo-relative path scoping the diff (after `--`). */
   path?: string;
+  /**
+   * Alternative to `path`: an explicit set of repo-relative paths scoping the
+   * diff (after `--`). Used to re-render a diff restricted to a subset of the
+   * change set; mutually exclusive with `path` in practice (`path` wins).
+   */
+  paths?: readonly string[];
 }
 
 export interface ChangedFileStat {
@@ -55,20 +62,20 @@ function scopeArgs(request: DiffRequest): { revs: string[]; paths: string[] } {
       : request.head === undefined
         ? [request.base]
         : [request.base, request.head];
-  const paths = request.path === undefined ? [] : [request.path];
+  const paths = request.path !== undefined ? [request.path] : [...(request.paths ?? [])];
   return { revs, paths };
 }
 
 /** Builds the fixed `git diff` argv for a request. Pure — the guard runs here. */
 export function buildDiffArgs(request: DiffRequest = {}): string[] {
-  assertSafePositional([request.base, request.head, request.path]);
+  assertSafePositional([request.base, request.head, request.path, ...(request.paths ?? [])]);
   const { revs, paths } = scopeArgs(request);
   return ["diff", ...revs, "--", ...paths];
 }
 
 /** Builds the fixed `git diff --numstat -z` argv for a request. Pure. */
 export function buildNumstatArgs(request: DiffRequest = {}): string[] {
-  assertSafePositional([request.base, request.head, request.path]);
+  assertSafePositional([request.base, request.head, request.path, ...(request.paths ?? [])]);
   const { revs, paths } = scopeArgs(request);
   return ["diff", "--numstat", "-z", ...revs, "--", ...paths];
 }
