@@ -8,11 +8,13 @@
 import { join } from "node:path";
 import { createAuditStore } from "./audit/store.js";
 import { loadConfig } from "./config/index.js";
+import { createSettingsStore } from "./config/settings.js";
 import { createLogger, type Logger } from "./logging/index.js";
 import { generateSessionSecret } from "./mcp/session-secret.js";
 import { startMcpServer } from "./mcp/server.js";
 import { registerAllTools } from "./mcp/tools.js";
 import { createRepositoryRegistry } from "./repository/registry.js";
+import { registerManagementRoutes } from "./server/management.js";
 import { createDaemonServices } from "./services.js";
 import { VERSION } from "./version.js";
 
@@ -101,15 +103,56 @@ async function main(): Promise<void> {
   });
 
   const registry = createRepositoryRegistry(config.appDataDir, logger);
+  // Runtime settings (Task 19): the Security/Settings pages persist these to
+  // <dataDir>/settings.json; the MCP tools enforce configured limits at call
+  // time and the audit store reads the retention window at startup (§49).
+  const settings = createSettingsStore({ dataDir: config.appDataDir, logger });
   // Durable daemon-wide audit store (plan §33/§34/§49): runs the retention
   // purge on startup and is injected as the MCP framework's audit recorder.
-  const audit = createAuditStore({ dataDir: config.appDataDir, logger });
-  const services = createDaemonServices({ config, logger, registry, audit });
+  const audit = createAuditStore({
+    dataDir: config.appDataDir,
+    logger,
+    maxRetentionDays: settings.get().auditRetentionDays,
+  });
+  const services = createDaemonServices({
+    config,
+    logger,
+    registry,
+    audit,
+    auditStore: audit,
+    settings,
+    // The built-in prompt templates ship in @repobridge/prompts (a later
+    // task). Until then GET /api/templates returns an empty list.
+    prompts: { templates: () => [] },
+  });
 
-  // Plan §53: one random secret per launch, held for the future management
-  // endpoints (Task 19). Never exposed over MCP, never logged.
+  // Plan §53: the MCP framework generates a per-launch secret for its own
+  // future endpoints; the MANAGEMENT secret is the ONE the Tauri host passes in
+  // via REPOBRIDGE_MANAGEMENT_SECRET / --management-secret. Both are never
+  // exposed over MCP and never logged.
   const sessionSecret = generateSessionSecret();
   services.extensions.sessionSecret = sessionSecret;
+
+  // Authenticated management API (Task 19): every /api/* route requires the
+  // management secret (fail-closed); /health and /mcp stay unauthenticated. The
+  // index/git services are created during MCP tool registration below, so the
+  // routes read them through getters that resolve per request.
+  const managementHandler = registerManagementRoutes({
+    services: {
+      config,
+      logger,
+      registry,
+      audit,
+      settings,
+      index: () => services.indexService,
+      gitService: () => services.gitService,
+      prompts: () => services.prompts,
+    },
+  });
+
+  logger.info("management API ready", {
+    secretConfigured: config.managementSecret !== undefined && config.managementSecret !== "",
+  });
 
   let handle;
   try {
@@ -118,6 +161,7 @@ async function main(): Promise<void> {
       logger,
       services,
       auditRecorder: audit,
+      managementHandler,
       registerTools: (controller) => {
         registerAllTools(controller, services);
       },

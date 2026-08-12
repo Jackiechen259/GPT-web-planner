@@ -38,7 +38,7 @@ import type { AuditEvent } from "@repobridge/shared";
 import type { AuditSink } from "../audit/recorder.js";
 import type { DaemonConfig } from "../config/index.js";
 import type { Logger } from "../logging/index.js";
-import { PortInUseError, startServer, type ServerHandle } from "../server/index.js";
+import { PortInUseError, startServer, type HttpRequestHandler, type ServerHandle } from "../server/index.js";
 import type { DaemonServices } from "../services.js";
 import { VERSION } from "../version.js";
 import type { McpToolResult } from "./errors.js";
@@ -169,6 +169,12 @@ export interface StartMcpServerDeps extends McpServerDeps {
    * task can register its 13 tools (see `mcp/tools.ts` `registerAllTools`).
    */
   registerTools?: (controller: McpServerController) => void;
+  /**
+   * Authenticated management API handler (Task 19). When supplied it is wired
+   * into the SAME loopback listener at `/api/*` alongside `/mcp` — one server,
+   * one port.
+   */
+  managementHandler?: HttpRequestHandler;
 }
 
 /** Handle to a running MCP daemon: base URL + graceful stop. */
@@ -456,6 +462,7 @@ export async function startMcpServer(deps: StartMcpServerDeps): Promise<McpServe
     try {
       handle = startServer({ ...config, port }, logger, {
         mcpHandler: (request) => controller.handleRequest(request),
+        managementHandler: deps.managementHandler,
       });
       break;
     } catch (err) {

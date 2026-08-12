@@ -35,10 +35,19 @@ export interface StartServerOptions {
    * it, `POST /mcp` answers 501 and other /mcp methods answer 404.
    */
   mcpHandler?: HttpRequestHandler;
+  /**
+   * When supplied, requests under `/api/*` are delegated to it (the management
+   * control plane, Task 19). The handler is responsible for authenticating
+   * every `/api/*` request; `/health` and `/mcp` are never routed here.
+   */
+  managementHandler?: HttpRequestHandler;
 }
 
 /** HTTP methods routed to the MCP handler when one is configured. */
 const MCP_METHODS: ReadonlySet<string> = new Set(["GET", "POST", "DELETE"]);
+
+/** Prefix of the authenticated management API (control plane). */
+const API_PREFIX = "/api/";
 
 /** Thrown when the configured port is already bound by another process. */
 export class PortInUseError extends Error {
@@ -61,7 +70,11 @@ function isEaddrInUse(err: unknown): err is { code: string } {
   );
 }
 
-function handleRequest(req: Request, mcpHandler?: HttpRequestHandler): Response | Promise<Response> {
+function handleRequest(
+  req: Request,
+  mcpHandler?: HttpRequestHandler,
+  managementHandler?: HttpRequestHandler,
+): Response | Promise<Response> {
   const { pathname } = new URL(req.url);
 
   if (req.method === "GET" && pathname === "/health") {
@@ -71,6 +84,17 @@ function handleRequest(req: Request, mcpHandler?: HttpRequestHandler): Response 
       pid: process.pid,
       uptimeMs: Math.round(process.uptime() * 1000),
     });
+  }
+
+  if (pathname.startsWith(API_PREFIX)) {
+    if (managementHandler !== undefined) {
+      return managementHandler(req);
+    }
+    // No management handler wired — the control plane is not available.
+    return Response.json(
+      { error: "not_implemented", message: "Management API is not configured." },
+      { status: 501 },
+    );
   }
 
   if (pathname === MCP_ENDPOINT_PATH) {
@@ -98,7 +122,7 @@ export function startServer(
   logger: Logger,
   options: StartServerOptions = {},
 ): ServerHandle {
-  const server = bindServer(config, options.mcpHandler);
+  const server = bindServer(config, options.mcpHandler, options.managementHandler);
   logger.info("http server listening", {
     host: config.host,
     port: server.port,
@@ -119,13 +143,17 @@ export function startServer(
  * SSE streams are long-lived, so `idleTimeout` is disabled — otherwise Bun
  * would tear down the MCP event stream after 10s.
  */
-function bindServer(config: DaemonConfig, mcpHandler?: HttpRequestHandler): Server<undefined> {
+function bindServer(
+  config: DaemonConfig,
+  mcpHandler?: HttpRequestHandler,
+  managementHandler?: HttpRequestHandler,
+): Server<undefined> {
   try {
     return Bun.serve({
       hostname: config.host,
       port: config.port,
       idleTimeout: 0,
-      fetch: (request) => handleRequest(request, mcpHandler),
+      fetch: (request) => handleRequest(request, mcpHandler, managementHandler),
     });
   } catch (err) {
     if (isEaddrInUse(err)) {

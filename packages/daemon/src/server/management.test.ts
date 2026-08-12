@@ -1,0 +1,561 @@
+/**
+ * Management API tests (plan §53, §54, Task 19): Bearer auth (fail-closed,
+ * constant-time), repository CRUD, index-status, activity, settings, templates.
+ *
+ * Hermetic: every server runs on an ephemeral port with a temp data dir and a
+ * test management secret; the audit/settings/registry stores are real (SQLite /
+ * JSON in the temp dir) so persistence is exercised end-to-end. No repository
+ * is actually indexed — the index-status test reads the registry status of a
+ * never-indexed repository.
+ */
+import { afterAll, describe, expect, it } from "bun:test";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  HARD_MAX_DIRECTORY_ENTRIES,
+  HARD_MAX_READ_LINES,
+  HARD_MAX_SEARCH_RESULTS,
+  MAX_DEPENDENCY_DEPTH,
+  MAX_DEPENDENCY_NODES,
+  MAX_DIRECTORY_ENTRIES,
+  MAX_GIT_DIFF_BYTES,
+  MAX_READ_BYTES,
+  MAX_READ_LINES,
+  MAX_SEARCH_RESULTS,
+} from "@repobridge/shared";
+import { createAuditStore, type AuditStore } from "../audit/store.js";
+import type { DaemonConfig } from "../config/index.js";
+import { createSettingsStore, type SettingsStore } from "../config/settings.js";
+import type { GitService } from "../git/index.js";
+import { createIndexService, type IndexService } from "../indexer/service.js";
+import { createLogger } from "../logging/index.js";
+import { createRepositoryRegistry, type RepositoryRegistry } from "../repository/registry.js";
+import type { PromptTemplate, PromptTemplateProvider } from "../services.js";
+import { startServer, type ServerHandle } from "./index.js";
+import { registerManagementRoutes } from "./management.js";
+
+const tmpDirs: string[] = [];
+afterAll(() => {
+  for (const dir of tmpDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+const silentLogger = createLogger({ level: "error", console: false });
+
+const TEST_SECRET = "test-management-secret";
+
+/** Five built-in prompt templates, matching the future @repobridge/prompts shape. */
+const STUB_TEMPLATES: readonly PromptTemplate[] = [
+  { id: "default", name: "Default", description: "Generic task prompt", template: "You are helping with {{task}}." },
+  { id: "code-review", name: "Code Review", description: "Review a diff", template: "Review the diff for {{repo}}." },
+  { id: "bug-fix", name: "Bug Fix", description: "Diagnose and fix a bug", template: "Fix the bug in {{file}}." },
+  { id: "refactor", name: "Refactor", description: "Refactor code safely", template: "Refactor {{file}}." },
+  { id: "setup", name: "Setup", description: "Set up the workspace", template: "Set up {{repo}}." },
+];
+
+const STUB_PROMPTS: PromptTemplateProvider = { templates: () => STUB_TEMPLATES };
+
+/**
+ * Hermetic git facade for the status route. The real service spawns `git
+ * --version` (up to a 5s probe); a stub keeps the route test fast and
+ * environment-independent — the management API only ever calls `isAvailable`.
+ */
+const STUB_GIT: GitService = {
+  isAvailable: async () => true,
+  getStatus: async () => {
+    throw new Error("getStatus is not used in management tests");
+  },
+  getDiff: async () => {
+    throw new Error("getDiff is not used in management tests");
+  },
+  getLog: async () => {
+    throw new Error("getLog is not used in management tests");
+  },
+};
+
+/** A running management test server plus the stores it was built from. */
+interface Harness {
+  url: string;
+  handle: ServerHandle;
+  dataDir: string;
+  registry: RepositoryRegistry;
+  audit: AuditStore;
+  settings: SettingsStore;
+  /** Stops the server and closes the audit database + index watchers. */
+  stop(): Promise<void>;
+}
+
+interface HarnessOptions {
+  /** Reuse an existing data dir (for persistence-across-restart tests). */
+  dataDir?: string;
+  /** Wire a real index service (index-status / index routes). */
+  index?: boolean;
+  /** Wire a real read-only git service (status.gitAvailable). */
+  git?: boolean;
+  /** Template provider; defaults to the 5-fixture stub, null disables it. */
+  prompts?: PromptTemplateProvider | null;
+  /** Management secret; defaults to TEST_SECRET. */
+  managementSecret?: string;
+}
+
+function startMgmtServer(options: HarnessOptions = {}): Harness {
+  const logger = silentLogger;
+  const dataDir = options.dataDir ?? mkdtempSync(join(tmpdir(), "repobridge-mgmt-test-"));
+  if (options.dataDir === undefined) tmpDirs.push(dataDir);
+
+  const config: DaemonConfig = {
+    host: "127.0.0.1",
+    port: 0,
+    appDataDir: dataDir,
+    logLevel: "error",
+    managementSecret: options.managementSecret ?? TEST_SECRET,
+  };
+
+  const registry = createRepositoryRegistry(dataDir, logger);
+  const settings = createSettingsStore({ dataDir, logger });
+  const audit = createAuditStore({ dataDir, logger, maxRetentionDays: 30 });
+  const index: IndexService | undefined = options.index
+    ? createIndexService({ dataDir, registry, logger })
+    : undefined;
+  const git = options.git ? STUB_GIT : undefined;
+
+  // undefined → the 5-fixture stub; null → no provider (empty list); a provider
+  // → used verbatim. Written as an if-chain so TS narrows the discriminated case.
+  let prompts: (() => PromptTemplateProvider | undefined) | undefined;
+  if (options.prompts === undefined) {
+    prompts = () => STUB_PROMPTS;
+  } else if (options.prompts === null) {
+    prompts = undefined;
+  } else {
+    // Capture the narrowed value in a const — TS resets property narrowing on
+    // `options` inside a closure, so a direct `() => options.prompts` would
+    // re-widen the type to include null.
+    const provider = options.prompts;
+    prompts = () => provider;
+  }
+
+  const handler = registerManagementRoutes({
+    services: {
+      config,
+      logger,
+      registry,
+      audit,
+      settings,
+      index: index === undefined ? undefined : () => index,
+      gitService: git === undefined ? undefined : () => git,
+      prompts,
+    },
+  });
+
+  const handle = startServer(config, logger, { managementHandler: handler });
+  return {
+    url: handle.url,
+    handle,
+    dataDir,
+    registry,
+    audit,
+    settings,
+    // Close the SQLite audit handle and any index watchers so Windows can
+    // release the temp dir during afterAll cleanup.
+    stop: async () => {
+      await handle.stop();
+      await index?.stopWatchers();
+      audit.stop();
+    },
+  };
+}
+
+/**
+ * Fetches a management route. `secret` is the Bearer secret to present; pass
+ * `null` to omit the header entirely. JSON bodies get a JSON content type.
+ */
+async function api(
+  base: string,
+  path: string,
+  init: RequestInit = {},
+  secret: string | null = TEST_SECRET,
+): Promise<Response> {
+  const headers = new Headers(init.headers);
+  if (secret !== null) headers.set("authorization", `Bearer ${secret}`);
+  if (init.body !== undefined && !headers.has("content-type")) {
+    headers.set("content-type", "application/json");
+  }
+  return fetch(`${base}${path}`, { ...init, headers });
+}
+
+/** Every management route, as method + representative path, for the 401 matrix. */
+const ALL_ROUTES: readonly { method: string; path: string; body?: unknown }[] = [
+  { method: "GET", path: "/api/status" },
+  { method: "GET", path: "/api/repositories" },
+  { method: "POST", path: "/api/repositories", body: { rootPath: "." } },
+  { method: "PATCH", path: "/api/repositories/repo-1", body: { enabled: true } },
+  { method: "DELETE", path: "/api/repositories/repo-1" },
+  { method: "POST", path: "/api/repositories/repo-1/index" },
+  { method: "GET", path: "/api/repositories/repo-1/index-status" },
+  { method: "GET", path: "/api/activity" },
+  { method: "DELETE", path: "/api/activity", body: {} },
+  { method: "GET", path: "/api/settings" },
+  { method: "PUT", path: "/api/settings", body: {} },
+  { method: "GET", path: "/api/templates" },
+];
+
+describe("management API — authentication (fail-closed, constant-time)", () => {
+  it("leaves /health unauthenticated", async () => {
+    const h = startMgmtServer();
+    const res = await fetch(`${h.url}/health`);
+    expect(res.status).toBe(200);
+    await h.stop();
+  });
+
+  it("denies every /api route without a Bearer token (401)", async () => {
+    const h = startMgmtServer();
+    for (const route of ALL_ROUTES) {
+      const res = await api(h.url, route.path, { method: route.method, body: route.body ? JSON.stringify(route.body) : undefined }, null);
+      expect(res.status, `${route.method} ${route.path}`).toBe(401);
+      expect(await res.json()).toEqual({ error: "unauthorized", message: "Unauthorized." });
+    }
+    await h.stop();
+  });
+
+  it("denies every /api route with a wrong Bearer token (401)", async () => {
+    const h = startMgmtServer();
+    for (const route of ALL_ROUTES) {
+      const res = await api(h.url, route.path, { method: route.method, body: route.body ? JSON.stringify(route.body) : undefined }, "wrong-secret");
+      expect(res.status, `${route.method} ${route.path}`).toBe(401);
+    }
+    await h.stop();
+  });
+
+  it("denies /api routes when no management secret is configured (fail-closed)", async () => {
+    const h = startMgmtServer({ managementSecret: undefined });
+    for (const route of ALL_ROUTES) {
+      const res = await api(h.url, route.path, { method: route.method, body: route.body ? JSON.stringify(route.body) : undefined }, "anything");
+      expect(res.status, `${route.method} ${route.path}`).toBe(401);
+    }
+    await h.stop();
+  });
+
+  it("never echoes the secret in a response body", async () => {
+    const h = startMgmtServer();
+    const res = await api(h.url, "/api/status");
+    const text = await res.text();
+    expect(text).not.toContain(TEST_SECRET);
+    await h.stop();
+  });
+});
+
+describe("management API — status", () => {
+  it("reports version, pid, uptime, port and indexer idle state", async () => {
+    const h = startMgmtServer();
+    const res = await api(h.url, "/api/status");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(typeof body.version).toBe("string");
+    expect(body.pid).toBe(process.pid);
+    expect(typeof body.uptimeMs).toBe("number");
+    expect(body.port).toBe(h.handle.port);
+    expect(body.indexerIdle).toBe(true); // no repository is indexing
+    await h.stop();
+  });
+
+  it("reports git availability as a boolean when the git service is wired", async () => {
+    const h = startMgmtServer({ git: true });
+    const res = await api(h.url, "/api/status");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.gitAvailable).toBe(true);
+    await h.stop();
+  });
+});
+
+describe("management API — repository CRUD", () => {
+  it("adds a repository (201), lists it, patches it and deletes it", async () => {
+    const h = startMgmtServer();
+    const rootDir = mkdtempSync(join(h.dataDir, "repo-root-"));
+    tmpDirs.push(rootDir);
+
+    const addRes = await api(h.url, "/api/repositories", {
+      method: "POST",
+      body: JSON.stringify({ name: "sample", rootPath: rootDir }),
+    });
+    expect(addRes.status).toBe(201);
+    const repo = (await addRes.json()) as Record<string, unknown>;
+    expect(typeof repo.id).toBe("string");
+    expect(repo.name).toBe("sample");
+    expect(repo.canonicalRootPath).toBe(rootDir);
+    expect(repo.enabled).toBe(true);
+    expect(repo.mcpEnabled).toBe(false);
+    const id = repo.id as string;
+
+    const listRes = await api(h.url, "/api/repositories");
+    expect(listRes.status).toBe(200);
+    const listed = (await listRes.json()) as { repositories: unknown[] };
+    expect(listed.repositories).toHaveLength(1);
+    expect((listed.repositories[0] as { id: string }).id).toBe(id);
+
+    const patchRes = await api(h.url, `/api/repositories/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled: false, mcpEnabled: true }),
+    });
+    expect(patchRes.status).toBe(200);
+    const patched = (await patchRes.json()) as Record<string, unknown>;
+    expect(patched.enabled).toBe(false);
+    expect(patched.mcpEnabled).toBe(true);
+
+    const delRes = await api(h.url, `/api/repositories/${id}`, { method: "DELETE" });
+    expect(delRes.status).toBe(204);
+
+    const after = (await (await api(h.url, "/api/repositories")).json()) as { repositories: unknown[] };
+    expect(after.repositories).toHaveLength(0);
+    await h.stop();
+  });
+
+  it("rejects a POST with a missing or non-existent root path (400)", async () => {
+    const h = startMgmtServer();
+    const missing = join(h.dataDir, "does-not-exist-xyz");
+    const res = await api(h.url, "/api/repositories", {
+      method: "POST",
+      body: JSON.stringify({ rootPath: missing }),
+    });
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("invalid_root");
+    await h.stop();
+  });
+
+  it("returns 404 for PATCH/DELETE of an unknown repository", async () => {
+    const h = startMgmtServer();
+    const patch = await api(h.url, "/api/repositories/nope", {
+      method: "PATCH",
+      body: JSON.stringify({ enabled: true }),
+    });
+    expect(patch.status).toBe(404);
+    const del = await api(h.url, "/api/repositories/nope", { method: "DELETE" });
+    expect(del.status).toBe(404);
+    await h.stop();
+  });
+
+  it("rejects a non-boolean patch field with 400", async () => {
+    const h = startMgmtServer();
+    const rootDir = mkdtempSync(join(h.dataDir, "repo-root-"));
+    tmpDirs.push(rootDir);
+    const addRes = await api(h.url, "/api/repositories", {
+      method: "POST",
+      body: JSON.stringify({ rootPath: rootDir }),
+    });
+    const id = ((await addRes.json()) as { id: string }).id;
+    const res = await api(h.url, `/api/repositories/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ enabled: "yes" }),
+    });
+    expect(res.status).toBe(400);
+    const body = (await res.json()) as { error: string };
+    expect(body.error).toBe("invalid_input");
+    await h.stop();
+  });
+});
+
+describe("management API — indexing", () => {
+  it("reports a never-indexed repository as not_indexed", async () => {
+    const h = startMgmtServer({ index: true });
+    const rootDir = mkdtempSync(join(h.dataDir, "repo-root-"));
+    tmpDirs.push(rootDir);
+    const addRes = await api(h.url, "/api/repositories", {
+      method: "POST",
+      body: JSON.stringify({ rootPath: rootDir }),
+    });
+    const id = ((await addRes.json()) as { id: string }).id;
+
+    const res = await api(h.url, `/api/repositories/${id}/index-status`);
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.repositoryId).toBe(id);
+    expect(body.indexStatus).toBe("not_indexed");
+    expect(body.indexedFiles).toBe(0);
+    await h.stop();
+  });
+
+  it("returns 404 for index-status of an unknown repository", async () => {
+    const h = startMgmtServer({ index: true });
+    const res = await api(h.url, "/api/repositories/nope/index-status");
+    expect(res.status).toBe(404);
+    await h.stop();
+  });
+});
+
+describe("management API — activity", () => {
+  function seedActivity(audit: AuditStore): void {
+    const now = Date.now();
+    audit.record({
+      timestamp: new Date(now - 5000).toISOString(),
+      tool: "read_file",
+      repository: "repo-1",
+      inputSummary: "read src/a.ts",
+      filesAccessed: 1,
+      linesAccessed: 4,
+      bytesReturned: 200,
+      durationMs: 3,
+      result: "success",
+    });
+    audit.record({
+      timestamp: new Date(now - 1000).toISOString(),
+      tool: "search_code",
+      repository: "repo-1",
+      inputSummary: "search for auth",
+      filesAccessed: 2,
+      linesAccessed: 0,
+      bytesReturned: 300,
+      durationMs: 7,
+      result: "denied",
+    });
+  }
+
+  it("lists seeded events newest-first and filters by tool/result", async () => {
+    const h = startMgmtServer();
+    seedActivity(h.audit);
+
+    const all = await api(h.url, "/api/activity");
+    expect(all.status).toBe(200);
+    const allBody = (await all.json()) as { events: { tool: string }[]; total: number };
+    expect(allBody.total).toBe(2);
+    expect(allBody.events.map((e) => e.tool)).toEqual(["search_code", "read_file"]);
+
+    const byTool = await api(h.url, "/api/activity?tool=search_code");
+    expect(((await byTool.json()) as { total: number }).total).toBe(1);
+
+    const byResult = await api(h.url, "/api/activity?result=denied");
+    expect(((await byResult.json()) as { total: number }).total).toBe(1);
+    await h.stop();
+  });
+
+  it("rejects an invalid result filter with 400", async () => {
+    const h = startMgmtServer();
+    const res = await api(h.url, "/api/activity?result=bogus");
+    expect(res.status).toBe(400);
+    await h.stop();
+  });
+
+  it("clears activity and returns an empty list afterwards", async () => {
+    const h = startMgmtServer();
+    seedActivity(h.audit);
+    const del = await api(h.url, "/api/activity", { method: "DELETE", body: JSON.stringify({}) });
+    expect(del.status).toBe(204);
+    const after = await api(h.url, "/api/activity");
+    expect(((await after.json()) as { total: number }).total).toBe(0);
+    await h.stop();
+  });
+});
+
+describe("management API — settings", () => {
+  it("GET returns the plan §49/§50 defaults", async () => {
+    const h = startMgmtServer();
+    const res = await api(h.url, "/api/settings");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as Record<string, unknown>;
+    expect(body.maxReadLines).toBe(MAX_READ_LINES);
+    expect(body.hardMaxReadLines).toBe(HARD_MAX_READ_LINES);
+    expect(body.maxReadBytes).toBe(MAX_READ_BYTES);
+    expect(body.maxSearchResults).toBe(MAX_SEARCH_RESULTS);
+    expect(body.hardMaxSearchResults).toBe(HARD_MAX_SEARCH_RESULTS);
+    expect(body.maxDirectoryEntries).toBe(MAX_DIRECTORY_ENTRIES);
+    expect(body.hardMaxDirectoryEntries).toBe(HARD_MAX_DIRECTORY_ENTRIES);
+    expect(body.maxDependencyNodes).toBe(MAX_DEPENDENCY_NODES);
+    expect(body.maxDependencyDepth).toBe(MAX_DEPENDENCY_DEPTH);
+    expect(body.maxGitDiffBytes).toBe(MAX_GIT_DIFF_BYTES);
+    expect(body.auditRetentionDays).toBe(30);
+    expect(body.symlinkPolicy).toBe("block");
+    expect(body.hiddenFilePolicy).toBe("index");
+    await h.stop();
+  });
+
+  it("PUT applies a valid partial update and GET reflects it", async () => {
+    const h = startMgmtServer();
+    const put = await api(h.url, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({ maxReadLines: 100, auditRetentionDays: 7 }),
+    });
+    expect(put.status).toBe(200);
+    const updated = (await put.json()) as Record<string, unknown>;
+    expect(updated.maxReadLines).toBe(100);
+    expect(updated.auditRetentionDays).toBe(7);
+    expect(updated.hardMaxReadLines).toBe(HARD_MAX_READ_LINES); // untouched field kept
+
+    const get = await api(h.url, "/api/settings");
+    expect(((await get.json()) as Record<string, unknown>).maxReadLines).toBe(100);
+    await h.stop();
+  });
+
+  it("rejects out-of-bounds values with 400 invalid_settings", async () => {
+    const h = startMgmtServer();
+    const zero = await api(h.url, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({ maxReadLines: 0 }),
+    });
+    expect(zero.status).toBe(400);
+    expect(((await zero.json()) as { error: string }).error).toBe("invalid_settings");
+
+    const over = await api(h.url, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({ maxReadLines: 1_000_001 }),
+    });
+    expect(over.status).toBe(400);
+
+    const softOverHard = await api(h.url, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({ maxReadLines: 2000, hardMaxReadLines: 1000 }),
+    });
+    expect(softOverHard.status).toBe(400);
+
+    const unknownKey = await api(h.url, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({ bogus: 1 }),
+    });
+    expect(unknownKey.status).toBe(400);
+    await h.stop();
+  });
+
+  it("persists a PUT across a daemon restart", async () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "repobridge-mgmt-reopen-"));
+    tmpDirs.push(dataDir);
+
+    const first = startMgmtServer({ dataDir });
+    const put = await api(first.url, "/api/settings", {
+      method: "PUT",
+      body: JSON.stringify({ maxReadLines: 100 }),
+    });
+    expect(put.status).toBe(200);
+    await first.stop();
+
+    const second = startMgmtServer({ dataDir });
+    const get = await api(second.url, "/api/settings");
+    expect(get.status).toBe(200);
+    expect(((await get.json()) as Record<string, unknown>).maxReadLines).toBe(100);
+    await second.stop();
+  });
+});
+
+describe("management API — prompt templates", () => {
+  it("GET /api/templates returns the five built-in templates", async () => {
+    const h = startMgmtServer();
+    const res = await api(h.url, "/api/templates");
+    expect(res.status).toBe(200);
+    const body = (await res.json()) as { templates: PromptTemplate[] };
+    expect(body.templates).toHaveLength(5);
+    for (const t of body.templates) {
+      expect(typeof t.id).toBe("string");
+      expect(typeof t.name).toBe("string");
+      expect(typeof t.description).toBe("string");
+      expect(typeof t.template).toBe("string");
+    }
+    expect(body.templates.map((t) => t.id)).toEqual(STUB_TEMPLATES.map((t) => t.id));
+    await h.stop();
+  });
+
+  it("returns an empty list when no template provider is wired", async () => {
+    const h = startMgmtServer({ prompts: null });
+    const res = await api(h.url, "/api/templates");
+    expect(res.status).toBe(200);
+    expect(((await res.json()) as { templates: unknown[] }).templates).toEqual([]);
+    await h.stop();
+  });
+});
