@@ -11,7 +11,14 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createLogger } from "../logging/index.js";
 import { createGitService, GitError } from "./index.js";
-import { commitFiles, makeGitRepo } from "./fixtures.js";
+import { commitFiles, hermeticGitEnv, makeGitRepo } from "./fixtures.js";
+
+// The facade spawns (`createGitService` → `runGit`) inherit `process.env` rather
+// than an injected env, so pin the hermetic vars (GIT_CONFIG_GLOBAL at the null
+// device, GIT_CONFIG_NOSYSTEM, GIT_TERMINAL_PROMPT=0) before any test runs —
+// otherwise a user-level `[diff] external` driver or other git config would leak
+// into the reads and break them. Fixture builds already use the same env.
+Object.assign(process.env, hermeticGitEnv());
 
 // git spawns are ~250 ms each on Windows, and a repo fixture needs several;
 // bun's default 5 s per-test timeout kills integration tests mid-fixture.
