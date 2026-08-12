@@ -4,7 +4,7 @@
  * server started on an ephemeral port (plan §18, §29, §30, §58).
  */
 import { afterAll, describe, expect, it } from "bun:test";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import net from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -448,5 +448,61 @@ describe("createMcpServer", () => {
     };
     controller.registerTool("echo", definition);
     expect(() => controller.registerTool("echo", definition)).toThrow(/already registered/);
+  });
+
+  it("masks raw exception text in the HTTP 500 fallback but logs it server-side", async () => {
+    // A tool whose inputSchema is not a Zod schema makes the SDK throw while the
+    // session is being built (buildSessionServer -> server.registerTool), so the
+    // very first POST drives handleRequest's catch — the HTTP 500 fallback.
+    // (Tool-handler throws are wrapped by the SDK into tool-error results, the
+    // structured §58 path, so this is the deterministic way to exercise the 500
+    // path.) The raw exception must never reach the client (§58) — only the
+    // server-side log sees it.
+    const config = testConfig({});
+    const logFile = join(config.appDataDir, "mcp-500.log");
+    const logger = createLogger({ level: "error", console: false, file: logFile });
+    const registry = createRepositoryRegistry(config.appDataDir, logger);
+    const audit = createAuditRecorder(logger);
+    const services = createDaemonServices({ config, logger, registry, audit });
+    const controller = createMcpServer({ services, logger, auditRecorder: audit });
+
+    controller.registerTool("broken", {
+      description: "a tool with an invalid schema",
+      inputSchema: { notAZodSchema: true } as unknown as z.ZodType,
+      readOnly: true,
+      handler: async () => ({ content: [] }),
+    });
+
+    const handle = startServer(config, logger, {
+      mcpHandler: (request) => controller.handleRequest(request),
+    });
+    try {
+      const res = await fetch(`${handle.url}${MCP_ENDPOINT_PATH}`, {
+        method: "POST",
+        headers: postHeaders(undefined),
+        body: JSON.stringify({
+          jsonrpc: "2.0",
+          id: 1,
+          method: "initialize",
+          params: {
+            protocolVersion: "2025-03-26",
+            capabilities: {},
+            clientInfo: { name: "test-client", version: "0.0.0" },
+          },
+        }),
+      });
+      expect(res.status).toBe(500);
+      const body = (await res.json()) as { error: string; message: string };
+      // The client sees only the fixed generic message — never the thrown text.
+      expect(body).toEqual({ error: "daemon_internal_error", message: "Internal server error" });
+      expect(JSON.stringify(body)).not.toContain("inputSchema must be a Zod schema");
+
+      // The full exception IS captured server-side in the structured log.
+      const log = readFileSync(logFile, "utf8");
+      expect(log).toContain("unhandled MCP request error");
+      expect(log).toContain("inputSchema must be a Zod schema");
+    } finally {
+      await handle.stop();
+    }
   });
 });

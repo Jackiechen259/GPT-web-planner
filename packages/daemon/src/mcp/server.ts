@@ -207,6 +207,13 @@ export function createMcpServer(deps: McpServerDeps): McpServerController {
   };
 
   const destroySession = async (session: McpSession): Promise<void> => {
+    // The transport's onclose does NOT fire onsessionclosed, so drop the entry
+    // explicitly — a stale entry would otherwise linger in the map and answer
+    // "Session not found" (404) forever instead of being reclaimed.
+    const sessionId = session.transport.sessionId;
+    if (sessionId !== undefined) {
+      sessions.delete(sessionId);
+    }
     await session.transport.close().catch(() => {
       // Best-effort: the transport may already be closed.
     });
@@ -286,10 +293,20 @@ export function createMcpServer(deps: McpServerDeps): McpServerController {
   };
 
   const internalErrorResponse = (err: unknown): Response => {
-    const message = err instanceof Error ? err.message : String(err);
-    logger.error("unhandled MCP request error", { error: message });
+    // The FULL error (message + stack) is logged server-side only. Plan §58
+    // forbids leaking raw exception text to clients, so the HTTP 500 carries a
+    // fixed generic message — SDK error text, TypeErrors and file paths never
+    // reach a response body.
+    if (err instanceof Error) {
+      logger.error("unhandled MCP request error", { error: err.message, stack: err.stack });
+    } else {
+      logger.error("unhandled MCP request error", { error: String(err) });
+    }
     // Plan §58 code DAEMON_INTERNAL_ERROR, surfaced as a structured response.
-    return Response.json({ error: "daemon_internal_error", message }, { status: 500 });
+    return Response.json(
+      { error: "daemon_internal_error", message: "Internal server error" },
+      { status: 500 },
+    );
   };
 
   return {
@@ -398,7 +415,9 @@ export async function startMcpServer(deps: StartMcpServerDeps): Promise<McpServe
   }
 
   const server = handle;
-  if (server.port !== config.port) {
+  // port 0 is ephemeral by design — the bound port always differs, so only warn
+  // when a concrete configured port had to fall back.
+  if (config.port !== 0 && server.port !== config.port) {
     logger.warn("configured MCP port was occupied; bound to a fallback port", {
       configuredPort: config.port,
       boundPort: server.port,
