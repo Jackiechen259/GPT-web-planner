@@ -4,7 +4,13 @@
  */
 import { describe, expect, it } from "bun:test";
 import { HARD_MAX_READ_BYTES, HARD_MAX_READ_LINES, MAX_READ_BYTES, MAX_READ_LINES } from "@repobridge/shared";
-import { FILE_TOO_LARGE, enforceReadLimits, truncationMetadata } from "./limits.js";
+import {
+  DEFAULT_LIMITS,
+  FILE_TOO_LARGE,
+  enforceReadLimits,
+  limitsFromSettings,
+  truncationMetadata,
+} from "./limits.js";
 
 describe("enforceReadLimits — byte budget", () => {
   it("allows a file at or under the 128 KiB budget", () => {
@@ -72,6 +78,83 @@ describe("enforceReadLimits — line budgets", () => {
 
   it("allows a request with no line range", () => {
     expect(enforceReadLimits({ fileSizeBytes: 10 }).allowed).toBe(true);
+  });
+});
+
+describe("limitsFromSettings (Task 19 settings-aware resolution)", () => {
+  it("resolves the shared §50 constants when no settings are given", () => {
+    expect(limitsFromSettings(undefined)).toEqual(DEFAULT_LIMITS);
+    expect(limitsFromSettings(null)).toEqual(DEFAULT_LIMITS);
+  });
+
+  it("resolves the shared constants for an empty partial", () => {
+    expect(limitsFromSettings({})).toEqual(DEFAULT_LIMITS);
+  });
+
+  it("overrides only the fields present in the settings subset", () => {
+    const limits = limitsFromSettings({ maxReadLines: 100, maxSearchResults: 25 });
+    expect(limits.maxReadLines).toBe(100);
+    expect(limits.maxSearchResults).toBe(25);
+    expect(limits.hardMaxReadLines).toBe(HARD_MAX_READ_LINES);
+    expect(limits.maxReadBytes).toBe(MAX_READ_BYTES);
+  });
+
+  it("keeps hardMaxReadBytes pinned to the absolute shared ceiling", () => {
+    expect(limitsFromSettings({ maxReadBytes: 64 }).hardMaxReadBytes).toBe(HARD_MAX_READ_BYTES);
+  });
+
+  it("ignores non-finite or non-number values, falling back to the constants", () => {
+    const limits = limitsFromSettings({
+      maxReadLines: Number.NaN,
+      maxSearchResults: Infinity,
+    });
+    expect(limits.maxReadLines).toBe(DEFAULT_LIMITS.maxReadLines);
+    expect(limits.maxSearchResults).toBe(DEFAULT_LIMITS.maxSearchResults);
+  });
+});
+
+describe("enforceReadLimits — Task 19 settings-aware budgets", () => {
+  it("applies the configured soft line budget when no explicit maxLines is given", () => {
+    expect(enforceReadLimits({ fileSizeBytes: 10, startLine: 1, endLine: 10, settings: { maxReadLines: 10 } }).allowed).toBe(true);
+    const denied = enforceReadLimits({
+      fileSizeBytes: 10,
+      startLine: 1,
+      endLine: 11,
+      settings: { maxReadLines: 10 },
+    });
+    expect(denied.allowed).toBe(false);
+    if (!denied.allowed) {
+      expect(denied.requestedLines).toBe(11);
+      expect(denied.maxLines).toBe(10);
+    }
+  });
+
+  it("applies the configured byte budget", () => {
+    expect(enforceReadLimits({ fileSizeBytes: 50, settings: { maxReadBytes: 50 } }).allowed).toBe(true);
+    expect(enforceReadLimits({ fileSizeBytes: 51, settings: { maxReadBytes: 50 } }).allowed).toBe(false);
+  });
+
+  it("lets an explicit caller parameter win over the settings value", () => {
+    expect(
+      enforceReadLimits({
+        fileSizeBytes: 10,
+        startLine: 1,
+        endLine: 50,
+        maxLines: 100,
+        settings: { maxReadLines: 10 },
+      }).allowed,
+    ).toBe(true);
+  });
+
+  it("still enforces the hard line cap even when the settings lower the soft budget", () => {
+    const denied = enforceReadLimits({
+      fileSizeBytes: 10,
+      startLine: 1,
+      endLine: HARD_MAX_READ_LINES + 1,
+      settings: { maxReadLines: 10 },
+    });
+    expect(denied.allowed).toBe(false);
+    if (!denied.allowed) expect(denied.hardMaxLines).toBe(HARD_MAX_READ_LINES);
   });
 });
 
