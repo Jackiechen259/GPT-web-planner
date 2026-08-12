@@ -29,6 +29,7 @@ export interface AuditEvent {
   tool: string;
   repository: string;
   inputSummary: string;
+  /** Number of files accessed by the call. */
   filesAccessed: number;
   linesAccessed: number;
   bytesReturned: number;
@@ -36,6 +37,12 @@ export interface AuditEvent {
   /** Outcome, e.g. "success" | "denied" | "error". */
   result: string;
   deniedReason?: string;
+  /**
+   * Repo-relative paths of the files the call accessed (plan §33/§34 Activity
+   * UI). Optional and additive: tools that only report a count leave it unset
+   * and the durable store keeps just the count. Never file contents.
+   */
+  filesAccessedPaths?: readonly string[];
 }
 
 /** Error codes returned by the daemon (§58). */

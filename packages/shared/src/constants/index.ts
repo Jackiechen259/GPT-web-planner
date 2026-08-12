@@ -55,6 +55,9 @@ export const DEFAULT_SENSITIVE_PATTERNS = [
   "terraform.tfstate",
   "terraform.tfstate.*",
   "secrets.*",
+  // The repository's own metadata (config, remotes, reflog, objects) is never
+  // exposed over MCP (§62 hardening): `.git/config` etc. must be denied.
+  ".git/",
 ] as const;
 
 /** Default directories and files to skip when scanning a repository (§9). */

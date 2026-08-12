@@ -35,7 +35,7 @@ import type {
 } from "@modelcontextprotocol/sdk/types.js";
 import { z } from "zod";
 import type { AuditEvent } from "@repobridge/shared";
-import type { AuditRecorder } from "../audit/recorder.js";
+import type { AuditSink } from "../audit/recorder.js";
 import type { DaemonConfig } from "../config/index.js";
 import type { Logger } from "../logging/index.js";
 import { PortInUseError, startServer, type ServerHandle } from "../server/index.js";
@@ -154,7 +154,12 @@ export interface McpServerController {
 export interface McpServerDeps {
   services: DaemonServices;
   logger: Logger;
-  auditRecorder: AuditRecorder;
+  /**
+   * The audit surface tool calls are recorded to. Both the in-memory ring
+   * buffer and the durable SQLite store satisfy it; the daemon injects the
+   * durable store (Task 9).
+   */
+  auditRecorder: AuditSink;
 }
 
 export interface StartMcpServerDeps extends McpServerDeps {

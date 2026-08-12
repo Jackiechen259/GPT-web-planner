@@ -19,15 +19,23 @@ export interface AuditFilter {
   result?: string;
 }
 
-export interface AuditRecorder {
+/**
+ * The audit surface the daemon layers consume: fire-and-forget recording plus a
+ * shutdown signal. Both the in-memory ring buffer and the durable SQLite store
+ * implement it, so the MCP framework and the service bag accept either.
+ */
+export interface AuditSink {
   /** Records an event; a no-op after {@link stop}. */
   record(event: AuditEvent): void;
+  /** Stops recording (shutdown signal). Existing events stay readable. */
+  stop(): void;
+}
+
+export interface AuditRecorder extends AuditSink {
   /** Returns matching events, newest first. */
   list(filter?: AuditFilter): AuditEvent[];
   /** Drops all recorded events. */
   clear(): void;
-  /** Stops recording (shutdown signal). Existing events stay readable. */
-  stop(): void;
 }
 
 /** Creates an in-memory audit recorder with a ring buffer capped at 10k. */

@@ -6,7 +6,7 @@
  * the modules under src/.
  */
 import { join } from "node:path";
-import { createAuditRecorder } from "./audit/recorder.js";
+import { createAuditStore } from "./audit/store.js";
 import { loadConfig } from "./config/index.js";
 import { createLogger, type Logger } from "./logging/index.js";
 import { generateSessionSecret } from "./mcp/session-secret.js";
@@ -101,7 +101,9 @@ async function main(): Promise<void> {
   });
 
   const registry = createRepositoryRegistry(config.appDataDir, logger);
-  const audit = createAuditRecorder(logger);
+  // Durable daemon-wide audit store (plan §33/§34/§49): runs the retention
+  // purge on startup and is injected as the MCP framework's audit recorder.
+  const audit = createAuditStore({ dataDir: config.appDataDir, logger });
   const services = createDaemonServices({ config, logger, registry, audit });
 
   // Plan §53: one random secret per launch, held for the future management

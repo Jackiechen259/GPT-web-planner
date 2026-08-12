@@ -7,7 +7,7 @@
  * object means `createMcpServer` and the tool handlers can reach whatever they
  * need without a web of constructor arguments.
  */
-import type { AuditRecorder } from "./audit/recorder.js";
+import type { AuditSink } from "./audit/recorder.js";
 import type { DaemonConfig } from "./config/index.js";
 import type { GitService } from "./git/index.js";
 import type { IndexService } from "./indexer/service.js";
@@ -20,8 +20,11 @@ export interface DaemonServices {
   logger: Logger;
   /** Registered repositories (list/get + mcpEnabled flag). */
   registry: RepositoryRegistry;
-  /** Audit recorder every MCP tool call is written to. */
-  audit: AuditRecorder;
+  /**
+   * Audit sink every MCP tool call is recorded to. The daemon injects the
+   * durable SQLite store; tests may inject the in-memory recorder.
+   */
+  audit: AuditSink;
   /** Read-only git facade (Task 7); wired in by Task 17's tools. */
   gitService?: GitService;
   /** SQLite index service (Task 5); wired in by Task 17's tools. */
@@ -38,7 +41,7 @@ export function createDaemonServices(deps: {
   config: DaemonConfig;
   logger: Logger;
   registry: RepositoryRegistry;
-  audit: AuditRecorder;
+  audit: AuditSink;
 }): DaemonServices {
   return {
     config: deps.config,
